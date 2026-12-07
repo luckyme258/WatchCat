@@ -15,8 +15,9 @@ import java.io.File
  * 一个 group 里按目标应用存一条：键 `policy.<目标包名>`。不能共用一个 `policy` 键——
  * 一个模块一份 group，共用就等于"给 A 配的名单也套到 B 上"。
  *
- * 文本格式与 [PkgPolicy.parse] 严格一致（由 [text] 生成），并强制写入本次开机 bootId：
- * 换一次开机旧授权自动失效（L10.1）。
+ * 文本格式与 [PkgPolicy.parse] 严格一致（由 [text] 生成）。
+ *
+ * 0.6.1 起不再写 `bootId`：名单是用户偏好，长期生效，重启不会失效（[PkgPolicy.enabled] 也不再比对）。
  */
 object P2Store {
 
@@ -50,6 +51,7 @@ object P2Store {
         val bootId: String? = null,
     )
 
+    /** 开机指纹：**只做诊断**。0.6.1 起名单长期生效，判定层不再比对它。 */
     fun bootId(): String = runCatching {
         File("/proc/sys/kernel/random/boot_id").readText().trim()
     }.getOrDefault("unknown")
@@ -78,11 +80,10 @@ object P2Store {
             .toSet()
     }.getOrDefault(emptySet())
 
-    fun text(t: Target, bootId: String): String = buildString {
+    fun text(t: Target): String = buildString {
         append("# WatchCat 应用列表策略（由 App 生成，勿手改）\n")
         append("version=1\n")
         append("armed=").append(if (t.armed) "yes" else "no").append('\n')
-        append("bootId=").append(bootId).append('\n')
         append("mode=").append(if (t.mode == PkgPolicy.Mode.SHOW) "show" else "hide").append('\n')
         // 只写当前 mode 用的那份集合：另一份是死数据，留着会和真实意图打架（应用宝那条 `mode=hide` 却残留一长串 `show=`）
         append("hide=").append(if (t.mode == PkgPolicy.Mode.HIDE) t.hide.sorted().joinToString(",") else "").append('\n')
@@ -110,8 +111,7 @@ object P2Store {
         if (target.armed && target.hide.isEmpty() && target.show.isEmpty() && !target.rom) {
             return "没有可藏的对象：名单为空且 ROM 层关闭，保存了也不会生效"
         }
-        val boot = bootId()
-        val body = text(target, boot)
+        val body = text(target)
         val p = prefs(ctx).edit().putString(keyOf(target.pkg), body)
         if (!p.commit()) return "写入失败：框架拒绝了这次 commit"
         val back = runCatching { prefs(ctx).getString(keyOf(target.pkg), null) }.getOrNull()
@@ -136,39 +136,15 @@ object P2Store {
         return if (still == null) "已删除：$pkg" else "删除失败：回读仍在"
     }
 
-    /**
-     * 开机后一键续期：把所有 bootId 跟当前不一致的策略改写成当前 bootId。
-     *
-     * 这是"安全设计在 UX 上的代价"——每轮开机旧授权必须失效（L10.1），但让用户逐个目标重进编辑器点保存
-     * 是纯手工折磨。续期只改 bootId 这一行，**名单与 armed 一律原样保留**，续期不等于重新授权。
-     */
-    fun renewBootId(ctx: Context): Pair<Int, Int> {
-        if (!isRemote()) return 0 to configured(ctx).size
-        val current = bootId()
-        var done = 0
-        var failed = 0
-        for (pkg in configured(ctx)) {
-            val t = read(ctx, pkg) ?: continue
-            if (t.bootId != null && t.bootId == current) continue
-            // 直接重写文本：走 save() 会顺手补基础可见集，违背"只改 bootId 一行"的承诺
-            val body = text(t, current)
-            val p = prefs(ctx).edit().putString(keyOf(pkg), body)
-            if (!p.commit()) { failed++; continue }
-            val back = runCatching { prefs(ctx).getString(keyOf(pkg), null) }.getOrNull()
-            if (back == body) done++ else failed++
-        }
-        return done to failed
-    }
-
     // ---- 0.6.0：单份隐藏名单（ListScheme） ----------------------------------------
     //
     // 与上面的 per-target `Target` 并存一段时间：P2 阶段只落存储与迁移，UI 还是旧的
     // （旧 UI 继续写 `policy.<pkg>`，钩子读不到 `hideList` 时按 `policy.<pkg>` 兜底，行为不变）；
-    // 等 P3 换成「隐藏名单」页之后，`Target`、`renewBootId`、`configured` 才删。
+    // 等 P3 换成「隐藏名单」页之后，`Target`、`configured` 才删。
 
     /**
      * 一份名单。**没有 `armed`**——名单非空即生效，这是"配置了但没启用"在数据模型上消失的关键。
-     * `bootId` 仍然保留：它只表示"本轮开机签发的授权"，重启后失效，由列表页一键续期。
+     * `bootId` 字段保留只为读旧文本做诊断，**不再参与生效判定**（0.6.1）。
      */
     data class Scheme(
         val hide: Set<String> = emptySet(),
@@ -194,11 +170,10 @@ object P2Store {
     }
 
     /** 名单为空时写 `armed=no`：空名单不该让每个被注入进程白挂几十个钩子，也不该让 ROM 层单独生效。 */
-    fun textScheme(s: Scheme, bootId: String): String = buildString {
+    fun textScheme(s: Scheme): String = buildString {
         append("# WatchCat 隐藏名单（由 App 生成，勿手改）\n")
         append("version=1\n")
         append("armed=").append(if (s.hide.isEmpty()) "no" else "yes").append('\n')
-        append("bootId=").append(bootId).append('\n')
         append("mode=hide\n")
         append("hide=").append(s.hide.sorted().joinToString(",")).append('\n')
         s.keepHome?.let { append("keep.home=").append(it).append('\n') }
@@ -220,25 +195,12 @@ object P2Store {
         if (s.keepHome.isNullOrEmpty() || s.keepIme.isNullOrEmpty()) {
             return "保护集不完整（读不到当前桌面或当前输入法）：整份名单不会被启用，已拒绝保存"
         }
-        val boot = bootId()
-        val body = textScheme(s, boot)
+        val body = textScheme(s)
         val p = prefs(ctx).edit().putString(KEY_LIST, body)
         if (!p.commit()) return "写入失败：框架拒绝了这次 commit"
         val back = runCatching { prefs(ctx).getString(KEY_LIST, null) }.getOrNull()
         if (back != body) return "写入后回读不符，已放弃（页面不显示为已生效）"
         return "已保存：藏 ${s.hide.size} 个" + if (s.rom) " + ROM 特征包" else ""
-    }
-
-    /** 开机后一键续期：只重写 bootId 这一行，名单与保护集原样保留。 */
-    fun renewSchemeBootId(ctx: Context): String {
-        if (!isRemote()) return "框架未连接，续期没有下发"
-        val s = readScheme(ctx) ?: return "还没有名单"
-        if (s.bootId == bootId()) return "名单没过期，不用续期"
-        val body = textScheme(s, bootId())
-        val p = prefs(ctx).edit().putString(KEY_LIST, body)
-        if (!p.commit()) return "续期失败：commit 被拒"
-        val back = runCatching { prefs(ctx).getString(KEY_LIST, null) }.getOrNull()
-        return if (back == body) "已续期（目标应用仍需冷启动）" else "续期后回读不符，已放弃"
     }
 
     /**
@@ -247,17 +209,20 @@ object P2Store {
      * 1. 把 `policy.<pkg>` 里 `mode=hide` 的集合**取并集**成一份名单（规则见 [LegacyMerge]）；
      * 2. `armed=yes` 的白名单目标无法用黑名单表达 → 记进 paused，UI 提示"已暂停套用"；
      * 3. 迁移时**必须**带一份现场探测的保护集，否则新文本会被完整性闸判死；
-     * 4. 原键改名 `legacy.policy.<pkg>` 而不是删除——留给回滚，也不再被旧 UI 当成"已配置"。
+     * 4. 旧名单里如果混进了当前桌面/输入法/WebView，**在写入前剥掉**（0.6.1）。
+     *    这一步是"去掉开机过期闸"的安全网：旧文本没有 keep，判定层拦不住第三方桌面，
+     *    只能迁移时用现场探测的保护集做减法，否则升级一开就是没桌面。
+     * 5. 原键改名 `legacy.policy.<pkg>` 而不是删除——留给回滚，也不再被旧 UI 当成"已配置"。
      *
      * 幂等：`hideList` 已存在或 `hideList.migrated` 已置位就直接返回 `done=false`，跑两次不会重复合并。
      */
-    data class Migrate(val merged: Int, val paused: List<String>, val done: Boolean)
+    data class Migrate(val merged: Int, val paused: List<String>, val dropped: Int, val done: Boolean)
 
     fun migrateLegacy(ctx: Context): Migrate {
-        if (!isRemote()) return Migrate(0, emptyList(), false)
+        if (!isRemote()) return Migrate(0, emptyList(), 0, false)
         val p = prefs(ctx)
         if (p.getString(KEY_LIST, null) != null || p.getBoolean(KEY_MIGRATED, false)) {
-            return Migrate(0, emptyList(), false)
+            return Migrate(0, emptyList(), 0, false)
         }
         val all = p.all
         val map = LinkedHashMap<String, String?>()
@@ -267,23 +232,27 @@ object P2Store {
         }
         val r = LegacyMerge.merge(map)
         val guard = PolicyGuard.keep(ctx)
+        val strip = LegacyMerge.stripKeep(r.hide, listOfNotNull(guard.home, guard.ime, guard.web))
         val body = textScheme(
             Scheme(
-                hide = r.hide,
+                hide = strip.hide,
                 keepHome = guard.home,
                 keepIme = guard.ime,
                 keepWeb = guard.web,
                 rom = true,
             ),
-            bootId(),
         )
         val ed = p.edit().putString(KEY_LIST, body).putBoolean(KEY_MIGRATED, true)
         for ((legacyPkg, text) in map) {
             ed.remove("policy.$legacyPkg")
             if (!text.isNullOrBlank()) ed.putString("legacy.policy.$legacyPkg", text)
         }
-        if (!ed.commit()) return Migrate(0, emptyList(), false)
+        if (!ed.commit()) return Migrate(0, emptyList(), 0, false)
         val back = runCatching { p.getString(KEY_LIST, null) }.getOrNull()
-        return if (back == body) Migrate(r.hide.size, r.paused, true) else Migrate(0, emptyList(), false)
+        return if (back == body) {
+            Migrate(strip.hide.size, r.paused, strip.dropped, true)
+        } else {
+            Migrate(0, emptyList(), 0, false)
+        }
     }
 }

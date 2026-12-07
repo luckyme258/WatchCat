@@ -74,7 +74,7 @@ class TargetScreen(private val act: MainActivity) {
         head.addView(
             Ui.tv(
                 act,
-                "按目标应用下发「应用列表伪装」策略：藏哪些包、是否连 ROM 特征包一起藏。默认不生效，只有显式启用且 bootId 匹配才动手。",
+                "按目标应用下发「应用列表伪装」策略：藏哪些包、是否连 ROM 特征包一起藏。默认不生效，显式启用后长期有效（重启不再失效）。",
                 11f,
                 Ui.MUTED,
             ).also { it.setPadding(0, Ui.dp(act, 3), 0, 0) },
@@ -129,6 +129,33 @@ class TargetScreen(private val act: MainActivity) {
         val cfg = configured()
         body.removeAllViews()
 
+        // 0.6.1 过渡提示：旧三态配置已经并成一份隐藏名单，但名单页还没做出来。
+        // 不提示的话，用户会看到「已配置」列表突然空了，以为配置丢了。
+        val scheme = runCatching { P2Store.readScheme(act) }.getOrNull()
+        if (scheme != null) {
+            val card = Ui.card(act)
+            val on = scheme.hide.isNotEmpty()
+            card.addView(
+                Ui.tv(
+                    act,
+                    if (on) "隐藏名单 · 已生效 · 藏 ${scheme.hide.size} 个应用" else "隐藏名单 · 空（暂无应用被藏）",
+                    13.5f,
+                    Ui.TEXT,
+                    bold = true,
+                ),
+            )
+            card.addView(
+                Ui.tv(
+                    act,
+                    "0.6.1 起名单长期有效，重启不再失效。名单的增删/批量加入在下一版给出入口；本页只管旧的三态配置。",
+                    10.5f,
+                    Ui.MUTED,
+                ).also { it.setPadding(0, Ui.dp(act, 2), 0, 0) },
+            )
+            body.addView(card)
+            body.addView(Ui.spacer(act, 10))
+        }
+
         val filterRow = Ui.row(act)
         filterRow.addView(Ui.chip(act, "三方应用", !showSystem) { showSystem = false; renderList() })
         filterRow.addView(gap(8))
@@ -160,7 +187,6 @@ class TargetScreen(private val act: MainActivity) {
             it.topMargin = Ui.dp(act, 8)
         })
 
-        renderStale(cfg)
         renderRemedyBoard(cfg)
 
         // 应用列表单独装进框里，搜索时只重绘它（别整页重建）
@@ -212,41 +238,10 @@ class TargetScreen(private val act: MainActivity) {
         target.addView(card)
     }
 
-    /** 开机后失效的一键续期：列表顶部一条，而不是让用户进 6 个页面各点一次保存。 */
-    private fun renderStale(cfg: Set<String>) {
-        val current = P2Store.bootId()
-        val stale = cfg.filter { p ->
-            val t = runCatching { P2Store.read(act, p) }.getOrNull() ?: return@filter false
-            t.bootId != null && t.bootId != current
-        }
-        if (stale.isEmpty()) return
-        val card = Ui.card(act)
-        card.addView(Ui.tv(act, "${stale.size} 个目标因重启失效（旧授权已过期）", 13f, Ui.WARN, bold = true))
-        card.addView(
-            Ui.tv(act, "续期只改 bootId 这一行，名单和姿态原样保留；续期后目标仍需冷启动。", 10.5f, Ui.MUTED)
-                .also { it.setPadding(0, Ui.dp(act, 2), 0, 0) },
-        )
-        val row = Ui.row(act)
-        row.setPadding(0, Ui.dp(act, 8), 0, 0)
-        row.addView(Ui.button(act, "一键续期（${stale.size} 个）", primary = true) {
-            act.bg {
-                val (done, failed) = P2Store.renewBootId(act)
-                act.ui {
-                    act.toast(if (failed == 0) "已续期 $done 个目标（记得让它们冷启动）" else "续期 $done 个，失败 $failed 个")
-                    renderList()
-                }
-            }
-        })
-        card.addView(row)
-        body.addView(card)
-        body.addView(Ui.spacer(act, 10))
-    }
-
     /** 行尾状态：null = 没配过；颜色 tone 用 ACCENT/WARN/FAINT 区分"生效 / 需注意 / 无害"。 */
     private fun statusFor(pkg: String, cfg: Set<String>): Pair<String, Int>? {
         if (pkg !in cfg) return null
         val t = runCatching { P2Store.read(act, pkg) }.getOrNull() ?: return "已配置" to Ui.FAINT
-        if (t.bootId != null && t.bootId != P2Store.bootId()) return "开机后失效" to Ui.WARN
         if (!t.armed) return "全部可见" to Ui.FAINT
         val base = when (t.mode) {
             PkgPolicy.Mode.SHOW -> "只看基础 · 传${t.show.size}"
