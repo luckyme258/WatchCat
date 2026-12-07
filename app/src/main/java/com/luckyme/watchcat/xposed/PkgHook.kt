@@ -37,7 +37,8 @@ import java.lang.reflect.Modifier
  * 列表/查询给空集合；`resolve*` 与 `launchIntent*` 给 null；`getNamesForUids` 原位置 null。
  *
  * 纪律：
- *   · 默认不生效：策略里 `armed=yes` + `bootId` 等于本次开机、且名单非空才挂钩（L10.1）；
+ *   · 默认不生效：策略里 `armed=yes` 且名单非空才挂钩（L10.1）；
+ *     0.6.1 起**不再要求 bootId 匹配**——名单是长期配置，重启不会失效；
  *   · 探针不受闸门影响：不管启用与否都写 `files/watchcat.p2.marker`（L17.2.1）；
  *   · fail-open：判定/过滤里任何异常都退回原逻辑（L10.4）；只有**明确判定要隐藏**时才抛契约异常；
  *   · 证据走 L15.2：钩子进程是应用 uid，只能写目标应用私有目录，由 App 用 su 归集；
@@ -154,7 +155,7 @@ object PkgHook {
             source = Source(openPrefs(api), File("$dataDir/files/$F_POLICY"), "policy.$pkgName"),
         )
         val snap = ctx.source.current()
-        val armed = PkgPolicy.enabled(snap, ctx.bootId)
+        val armed = PkgPolicy.enabled(snap)
 
         val hooked = ArrayList<String>()
         val hookedNames = HashSet<String>()
@@ -199,7 +200,6 @@ object PkgHook {
                 append("\narmed=").append(if (armed) "yes" else "no")
                 append("\npolicy=").append(when {
                     !ctx.source.present() -> "missing"
-                    snap.armed && snap.bootId == null -> "badboot"
                     snap.armed -> "ok"
                     else -> "disarmed"
                 })
@@ -217,7 +217,8 @@ object PkgHook {
                 append("\ndeclared=").append(declared)
                 append("\ndiag=").append(if (diag.isEmpty()) "-" else diag.joinToString(";").take(600))
                 append("\nbootId=").append(ctx.bootId)
-                append("\ngateBootId=").append(snap.bootId ?: "none")
+                // 仅诊断：旧文本里写过的开机指纹。0.6.1 起不参与判定，重启也不会失效。
+                append("\nbootIdInText=").append(snap.bootId ?: "none")
             },
         )
     }
@@ -240,7 +241,7 @@ object PkgHook {
      */
     private fun handle(chain: XposedInterface.Chain, name: String, ctx: Ctx): Any? {
         val snap = ctx.source.current()
-        if (!PkgPolicy.enabled(snap, ctx.bootId)) return chain.proceed()
+        if (!PkgPolicy.enabled(snap)) return chain.proceed()
 
         val argPkg = argPackage(chain)
         if (argPkg != null && safelyHidden(argPkg, null, ctx, snap)) {

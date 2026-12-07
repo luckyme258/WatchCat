@@ -15,7 +15,7 @@ package com.luckyme.watchcat.xposed
  * ```
  * version=1
  * armed=yes                       # 必须显式写 yes；缺省=不启用（L10.1 默认不生效）
- * bootId=<本次开机 boot_id>       # 与当前 boot_id 不一致=不启用（重启后旧授权失效）
+ * bootId=<历史字段，0.6.1 起忽略>   # 只为兼容旧文本保留解析，不再参与任何判定
  * mode=hide                       # hide=黑名单隐藏 | show=白名单可见
  * hide=com.a,com.b                # mode=hide 时生效
  * show=com.c,com.d                # mode=show 时生效（空集合=不隐藏任何东西，fail-open）
@@ -23,7 +23,9 @@ package com.luckyme.watchcat.xposed
  * ```
  *
  * 设计取舍：
- *   · **默认全可见**：没有策略、策略坏掉、bootId 对不上，一律不隐藏（L10.4 fail-open）。
+ *   · **默认全可见**：没有策略、策略坏掉、`armed` 不是显式 yes，一律不隐藏（L10.4 fail-open）。
+ *   · **配置长期生效**（0.6.1 起）：名单非空即按用户意图长期生效，不再有"换一次开机就失效"的闸门。
+ *     授权过期那套语义已废弃——名单是用户偏好，不是一次性授权；撤销的唯一方式是把它从名单里删掉。
  *   · **白名单模式不允许空**：`show` 为空时按"不隐藏"处理。真按"除了列表全隐藏"跑，
  *     一次写错就把目标应用的所有依赖都藏了，等于把应用搞崩。
  *   · **系统身份与自身永不隐藏**：调用者自己的包、自身 uid 下的包、uid<10000 的系统应用、
@@ -52,6 +54,7 @@ object PkgPolicy {
         val hide: Set<String> = emptySet(),
         val show: Set<String> = emptySet(),
         val armed: Boolean = false,
+        /** 旧文本里带的开机指纹，**0.6.1 起只做诊断/兼容，不参与判定**。 */
         val bootId: String? = null,
         val version: Int = 1,
         /** 内建 ROM 特征包层：**必须显式 `rom=yes` 才开**（与 `armed=yes` 同一条纪律：默认不生效）。 */
@@ -112,20 +115,22 @@ object PkgPolicy {
     }
 
     /**
-     * 这份策略在当前这次开机上是否真的启用。
+     * 这份策略是否真的启用。
      *
-     * 四条同时满足才算启用：显式 `armed=yes`、`bootId` 等于当前 boot_id、**保护集完整**、
-     * 且**有东西可藏**（用户名单非空，或显式 `rom=yes` 让内建 ROM 层参与）。什么都没得藏时"启用"
+     * 三条同时满足才算启用：显式 `armed=yes`、**保护集完整**、且**有东西可藏**
+     * （用户名单非空，或显式 `rom=yes` 让内建 ROM 层参与）。什么都没得藏时"启用"
      * 没有任何意义，还会让每个被注入进程白挂几十个钩子，所以直接判不启用。
+     *
+     * **不再看 bootId**（0.6.1）：重启、换开机都不影响生效。这是刻意的——
+     * 旧口径"换开机旧授权失效"让用户每次重启都要进页面续期，与"省心"直接冲突。
      *
      * **完整性闸**（0.6.0）：新格式（写了 `keep.home` / `keep.ime` / `keep.web` 任意一个）
      * 必须同时带"当前桌面"与"当前输入法"，缺一个就整份不启用。宁可整份不生效（fail-open），
      * 也不带一份算漏的保护集去藏东西——藏掉唯一输入法会让设备没键盘。
      * 旧文本一个 keep 键都没写时跳过这一闸，保持向后兼容（升级不炸旧配置）。
      */
-    fun enabled(snapshot: Snapshot, currentBootId: String): Boolean {
+    fun enabled(snapshot: Snapshot): Boolean {
         if (!snapshot.armed) return false
-        if (snapshot.bootId == null || snapshot.bootId != currentBootId) return false
         if (hasAnyKeep(snapshot) && (snapshot.keepHome == null || snapshot.keepIme == null)) return false
         if (snapshot.rom) return true
         return when (snapshot.mode) {

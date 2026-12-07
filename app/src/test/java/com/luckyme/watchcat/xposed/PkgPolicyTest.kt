@@ -12,7 +12,8 @@ import org.junit.Test
  *   · 默认全可见（fail-open），否则用户什么都没配就把应用搞崩；
  *   · 系统身份/自身永不隐藏（自杀保护）；
  *   · 白名单模式空集=不隐藏（一次写错不该把目标应用的所有依赖藏掉）；
- *   · bootId 与本次开机不一致=授权失效（L10.1 的"重启后旧授权一律无效"）。
+ *   · **配置长期生效**（0.6.1）：bootId 不再是生效条件，换开机照样生效；
+ *     旧文本里的 bootId 只当历史字段，不能让它把已配好的名单判死。
  */
 class PkgPolicyTest {
 
@@ -35,21 +36,24 @@ class PkgPolicyTest {
     @Test
     fun emptyPolicyIsNeverEnabled() {
         val snap = p.parse(null)
-        assertFalse(p.enabled(snap, boot))
+        assertFalse(p.enabled(snap))
         assertFalse(p.isHidden("com.other.app", null, selfPkg, selfUid, snap))
     }
 
     @Test
-    fun armedRequiresMatchingBootId() {
+    fun armedSurvivesReboot() {
         val snap = hide("com.other.app")
-        assertTrue(p.enabled(snap, boot))
-        assertFalse(p.enabled(snap, "boot-bbb"))
+        assertTrue(p.enabled(snap))
+        // 旧文本里写着别的开机指纹也不能让名单失效：这就是"去除授权过期"的验收点
+        val oldBoot = p.parse("version=1\narmed=yes\nbootId=boot-bbb\nmode=hide\nhide=com.other.app\n")
+        assertEquals("boot-bbb", oldBoot.bootId)
+        assertTrue(p.enabled(oldBoot))
     }
 
     @Test
     fun armedWithoutListIsNotEnabled() {
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=\n")
-        assertFalse(p.enabled(snap, boot))
+        assertFalse(p.enabled(snap))
     }
 
     @Test
@@ -103,7 +107,7 @@ class PkgPolicyTest {
             """.trimIndent()
         )
         assertEquals(setOf("com.a", "com.b"), snap.hide)
-        assertTrue(p.enabled(snap, boot))
+        assertTrue(p.enabled(snap))
     }
 
     // ---- ROM 特征包层（2026-11-22 新增）----
@@ -113,13 +117,13 @@ class PkgPolicyTest {
         // 只写 armed+bootId，不写 rom=yes：ROM 层不生效，空名单也不启用（默认不生效，L10.1）
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=\n")
         assertFalse(snap.rom)
-        assertFalse(p.enabled(snap, boot))
+        assertFalse(p.enabled(snap))
         assertFalse(p.isHidden("org.lineageos.updater", 1000, selfPkg, selfUid, snap))
 
         // 显式 rom=yes：即使用户名单为空也算"有东西可藏"
         val romOnly = p.parse("version=1\narmed=yes\nbootId=$boot\nrom=yes\n")
-        assertTrue(p.enabled(romOnly, boot))
-        assertFalse("换一次开机就该失效", p.enabled(romOnly, "boot-bbb"))
+        assertTrue(p.enabled(romOnly))
+        assertTrue("rom=yes 且没名单，换开机也要继续生效", p.enabled(p.parse("version=1\narmed=yes\nbootId=boot-bbb\nrom=yes\n")))
     }
 
     @Test
@@ -181,7 +185,7 @@ class PkgPolicyTest {
     fun emptyShowSetStaysFailOpenAndNotEnabled() {
         // show 为空 = fail-open（全可见）。App 侧必须补基础集，钩子侧不能"空集隐藏"，否则把依赖全藏崩应用
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=show\nshow=\n")
-        assertFalse("空白名单不算启用，别给每个进程白挂 60+ 钩子", p.enabled(snap, boot))
+        assertFalse("空白名单不算启用，别给每个进程白挂 60+ 钩子", p.enabled(snap))
         assertFalse(p.isHidden("com.tencent.mm", 10181, selfPkg, selfUid, snap))
     }
 
@@ -245,13 +249,13 @@ class PkgPolicyTest {
     @Test
     fun incompleteKeepIsNotEnabled() {
         val snap = keep(listOf("com.tencent.mm"), "com.miui.home", null)
-        assertFalse("缺当前输入法就整份不启用（fail-open），宁可什么都不藏", p.enabled(snap, boot))
+        assertFalse("缺当前输入法就整份不启用（fail-open），宁可什么都不藏", p.enabled(snap))
     }
 
     @Test
     fun legacyTextWithoutKeepStillWorks() {
         val snap = hide("com.tencent.mm") // 旧格式：没有任何 keep.* 键
-        assertTrue("升级不能把旧配置直接判死", p.enabled(snap, boot))
+        assertTrue("升级不能把旧配置直接判死", p.enabled(snap))
     }
 
     @Test

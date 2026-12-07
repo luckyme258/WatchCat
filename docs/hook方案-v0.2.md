@@ -512,6 +512,10 @@ P0 的四条里 **① 与 ③ 已结项**：① 的结论是"Zig 只留哨兵"�
 20. **删掉 armed：姿态即启用**（0.5.9）：事故已证明"配置了但没启用"是两个控件表达同一件事的必然产物，因此 UI 上取消 `armed` 开关，`armed` 改由姿态推导——「只看基础」/「自定义」= armed=yes，「全部可见」= armed=no（钩子仍注入但不判定）。三态成为唯一入口：列表行点一下弹三选一，选完立即下发；「自定义」不再先写一份 `mode=HIDE + hide=空` 的空策略再被 `save()` 拒成"没有可藏的对象"，而是**直接进编辑器勾选**（`openEditorWithMode`）。配套三件：① 行内状态加瞬时档 `已下发 · 待冷启动`（`pendingRestart` 只活在本次会话，重开页面即丢，因为进程状态不能靠猜缓存）；② 列表顶部加"开机后失效"提醒带 + **一键续期**（`P2Store.renewBootId`，只重写 `bootId` 一行、保留名单与姿态，把 6 次手工保存压成 1 次点击）；③ 列表加搜索框，行区独立重绘（`renderRows`），搜索/切换姿态不再整页重建、不打断滚动。删除策略与跨目标全部放行都必须先确认。依据见规范 L19 / L20。
 21. **P2 收敛为单份隐藏名单，系统包保护改用 Android 标记**（0.6.0 定案，2026-11-28；四项已拍板：黑名单 / 目标维度交 scope / 当前默认三件不可藏 / rom 固定内建）：① 存储从"N 份 `policy.<pkg>`"收敛成"1 份 `hideList`"，`armed`/`mode`/`show` 全删，名单非空 + `bootId` 匹配即生效——**"配置了但没启用"从数据模型上消失**；② 目标维度不再由 App 维护，改由框架 `scope` 承担（名单生效范围 = scope 里的具体包），App 侧只在"加入名单/开启"时自动触发 scope 加入；③ 防变砖改用 Android 自己的标记：`uid<10000`、`resolveActivity(HOME)`、`DEFAULT_INPUT_METHOD`、当前 WebView 四项**写入时否决 + 运行时 keep 兜底**（两道独立闸，见 §5.7）；`FLAG_SYSTEM` / `FLAG_UPDATED_SYSTEM_APP` 只做 UI 角标、不否决，因为 Android 没有"系统骨架 vs 普通预装"的界线，厂商商城与 Settings 同为 `FLAG_SYSTEM`，只能用 uid 与 role 分开；④ 完整性闸：`keep` 缺桌面或输入法即整份 `enabled=false`（fail-open）。依据是 0.5.5–0.5.9 的事故链（armed 双控件、`mode=hide` 残留 `show=` 死数据、白名单空集崩）+ 两条实测（Gboard uid 10189、第三方桌面 uid>10000 都躲得过 `uid<10000` 保护）。
 
+22. **去掉"授权过期"，名单是长期偏好**（0.6.1，2026-12-07）：`bootId` 闸门作废——判定层 `enabled()` 不再比对开机指纹，marker 里只留 `bootIdInText=` 做诊断，`P2Store.text/textScheme` 不再写 `bootId`，`renewBootId` / `renewSchemeBootId` 与列表页"开机后失效 · 一键续期"整段删除。
+    动机是实测：一次设备重启让所有旧 `armed=yes` 全部失效，名单整体 fail-open——"藏起来的应用又出现了"比"藏得太久"更伤信任。
+    代价与对策：闸一关，旧 `policy.*` 会立刻按旧语义恢复生效，而旧文本**没有 keep**，判定层拦不住第三方桌面/输入法。因此迁移必须在最先的可用时机跑完（`WatchCatApp.onCreate` + `onServiceBind` 双触发，`hideList` / `hideList.migrated` 保证幂等），并且迁移写入前用现场探测的保护集做减法（`LegacyMerge.stripKeep`，剥掉的个数记进 `Migrate.dropped`）。剪贴板的 `ClipGate.armedNow` 是另一条独立闸，本轮不动。
+
 **已定（2026-11-21）**
 
 1. P0 第一条 = **Zig 进 system_server 的加载探针**，但表述修正为：先用 `onSystemServerStarting` 证明"框架告知我在 system_server"，再跑 `wc_engine_ping`（v2.1 的教训是"加载了但钩不上"，所以两步必须都过）。

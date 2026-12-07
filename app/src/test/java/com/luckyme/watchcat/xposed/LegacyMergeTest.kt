@@ -81,4 +81,24 @@ class LegacyMergeTest {
         )
         assertEquals(setOf("com.tencent.mm"), r.hide)
     }
+
+    @Test
+    fun stripKeepRemovesCurrentHomeImeAndWebView() {
+        // 旧名单没有 keep，判定层拦不住第三方桌面/输入法：迁移时必须用现场探测的保护集做减法，
+        // 否则"去掉开机过期闸"的同一版会让旧名单当场生效、直接把桌面藏掉。
+        val strip = LegacyMerge.stripKeep(
+            setOf("com.miui.home", "com.google.android.inputmethod.latin", "com.tencent.mm"),
+            listOf("com.miui.home", "com.google.android.inputmethod.latin", null),
+        )
+        assertEquals(setOf("com.tencent.mm"), strip.hide)
+        assertEquals(2, strip.dropped)
+    }
+
+    @Test
+    fun stripKeepWithoutGuardKeepsEverything() {
+        val hide = setOf("com.miui.home", "com.tencent.mm")
+        val strip = LegacyMerge.stripKeep(hide, listOf(null, null))
+        assertEquals("保护集读不到时不能瞎剥，宁可原样保留等完整性闸整份不启用", hide, strip.hide)
+        assertEquals(0, strip.dropped)
+    }
 }
