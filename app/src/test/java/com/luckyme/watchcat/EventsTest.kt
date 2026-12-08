@@ -16,8 +16,9 @@ import org.junit.Test
  */
 class EventsTest {
 
-    private fun line(ts: Long, caller: String, api: String, target: String, act: String, n: Int = 1, kind: String = "single") =
-        "ts=$ts pkg=$caller uid=10194 pid=123 api=$api target=$target act=$act n=$n kind=$kind module=0.7.0"
+    private fun line(ts: Long, caller: String, api: String, target: String, act: String, n: Int = 1, kind: String = "single", why: String? = null) =
+        "ts=$ts pkg=$caller uid=10194 pid=123 api=$api target=$target act=$act n=$n kind=$kind" +
+            (if (why != null) " why=$why" else "") + " module=0.7.2"
 
     @Test
     fun parseReadsEveryField() {
@@ -76,6 +77,25 @@ class EventsTest {
         assertEquals(1, rows.size)
         assertEquals(5, rows[0].times)
         assertEquals(setOf("com.bing", "com.alipay"), rows[0].callers)
+    }
+
+    @Test
+    fun romHitsStayOutOfProtectTargets() {
+        // 0.7.2 口径修正：撞 ROM 默认隐藏层的命中不能算进"涉及 N 个保护应用"
+        val ev = Events.parseAll(
+            listOf(
+                line(10, "com.coolapk.market", "getPackageInfo", "com.taobao", "nnf", why = "list"),
+                line(20, "com.coolapk.market", "getPackageInfo", "org.lineageos.updater", "nnf", why = "rom"),
+                line(30, "com.coolapk.market", "getPackageInfo", "org.lineageos.jelly", "nnf", why = "rom"),
+            )
+        )
+        assertTrue("老文本没有 why 的仍算名单命中", ev[0].why == "list")
+        assertTrue(ev[1].rom)
+        val rows = Events.byTarget(ev)
+        assertEquals(1, rows.size)
+        assertEquals("com.taobao", rows[0].target)
+        // 调用方侧仍要看到这些查询：藏没藏是另一回事
+        assertEquals(3, Events.byCaller(ev).first().times)
     }
 
     @Test

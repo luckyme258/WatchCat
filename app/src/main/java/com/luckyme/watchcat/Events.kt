@@ -4,10 +4,13 @@ package com.luckyme.watchcat
  * 照明弹的事件解析与聚合（纯 JVM，无 android.*，可单测）。
  *
  * 事件行由 `PkgHook` 写：
- * `ts=<ms> pkg=<调用方> api=<方法> target=<被查包> act=<nnf|iae|null|filter|allow> n=<次数> kind=<single|scan> pid=<pid> module=<ver>`
+ * `ts=<ms> pkg=<调用方> api=<方法> target=<被查包> act=<nnf|iae|null|filter|allow> n=<次数> kind=<single|scan> why=<list|rom> pid=<pid> module=<ver>`
  *
  * 只有 `act` 属于 `nnf/iae/null/filter` 的才是"想看但没看到"（命中保护名单）；
  * `allow` 只会在"全量采集"档出现，是"看了而且看到了"，照明弹默认不展示，但解析保留。
+ *
+ * 0.7.2 起带 `why`：`list`＝撞的是用户保护名单里的包，`rom`＝撞的是 ROM 默认隐藏层。
+ * 老版本的行没有这个字段，一律按 `list` 算（那时 ROM 层命中也被算进名单，口径一致）。
  */
 object Events {
 
@@ -19,9 +22,13 @@ object Events {
         val act: String,
         val n: Int,
         val kind: String,
+        val why: String = "list",
     ) {
         /** 命中：真的被藏掉了（照明弹的正片）。 */
         val hit: Boolean get() = act == "nnf" || act == "iae" || act == "null" || act == "filter"
+
+        /** 是 ROM 默认隐藏层挡的，不是用户保护名单。 */
+        val rom: Boolean get() = why == "rom"
     }
 
     private val RE_TS = Regex(" ts=([0-9]+)")
@@ -47,6 +54,7 @@ object Events {
             act = act,
             n = RE_N.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1,
             kind = map["kind"] ?: if (api.startsWith("query") || api.startsWith("getInstalled")) "scan" else "single",
+            why = map["why"] ?: "list",
         )
     }
 
@@ -81,18 +89,20 @@ object Events {
         }.sortedByDescending { it.times }
     }
 
-    /** 按被查看的包聚合（照明弹「保护应用」chip）。 */
+    /** 按被查看的包聚合（照明弹「保护应用」chip）。**只算用户保护名单的命中**，ROM 层命中不进这里。 */
     data class ByTarget(
         val target: String,
         val times: Int,
         val callers: Set<String>,
+        val firstTs: Long,
         val lastTs: Long,
+        val methods: Map<String, Int>,
     )
 
     fun byTarget(events: List<Event>): List<ByTarget> {
         val groups = LinkedHashMap<String, MutableList<Event>>()
         for (e in events) {
-            if (!e.hit) continue
+            if (!e.hit || e.rom) continue
             groups.getOrPut(e.target) { mutableListOf() }.add(e)
         }
         return groups.map { (target, list) ->
@@ -100,7 +110,9 @@ object Events {
                 target = target,
                 times = list.sumOf { it.n },
                 callers = list.map { it.caller }.toSet(),
+                firstTs = list.minOf { it.ts },
                 lastTs = list.maxOf { it.ts },
+                methods = list.groupBy { it.api }.mapValues { (_, v) -> v.sumOf { it.n } },
             )
         }.sortedByDescending { it.times }
     }

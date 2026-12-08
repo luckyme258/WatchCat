@@ -2,6 +2,7 @@ package com.luckyme.watchcat.xposed
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -124,19 +125,47 @@ class PkgPolicyTest {
         assertTrue(p.enabled(snap))
     }
 
-    // ---- ROM 特征包层 ----
+    // ---- ROM 特征包层（0.7.2：默认开 + 例外名单） ----
 
     @Test
-    fun romLayerMustBeExplicitlyOptedIn() {
+    fun romLayerIsOnByDefaultButNeverEnablesAlone() {
+        // 0.7.2 口径：ROM 层缺省开（用户不用去找开关），但名单为空时整层跟着不生效
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=\n")
-        assertFalse(snap.rom)
-        assertFalse(p.enabled(snap))
-        assertFalse(p.isHidden("org.lineageos.updater", 1000, selfPkg, selfUid, snap))
+        assertTrue("rom 缺省为开", snap.rom)
+        assertFalse("名单空 → 整份不启用，ROM 层也不生效", p.enabled(snap))
 
-        // 显式 rom=yes：即使用户名单为空也算"有东西可藏"
-        val romOnly = p.parse("version=1\narmed=yes\nbootId=$boot\nrom=yes\n")
-        assertTrue(p.enabled(romOnly))
-        assertTrue("rom=yes 且没名单，换开机也要继续生效", p.enabled(p.parse("version=1\narmed=yes\nbootId=boot-bbb\nrom=yes\n")))
+        val withList = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=com.other.app\n")
+        assertTrue(p.enabled(withList))
+        assertTrue(p.isHidden("org.lineageos.updater", 1000, selfPkg, selfUid, withList))
+    }
+
+    @Test
+    fun unromReleasesOnePackageOnly() {
+        // 用户口径："把这些放到默认隐藏，但也要能逐个取消"
+        val snap = p.parse(
+            "version=1\narmed=yes\nhide=com.other.app\n" +
+                "unrom=org.lineageos.updater\n",
+        )
+        assertFalse(
+            "取消隐藏的那个必须放开",
+            p.isHidden("org.lineageos.updater", 1000, selfPkg, selfUid, snap),
+        )
+        assertTrue(
+            "其余 ROM 包继续默认挡着",
+            p.isHidden("org.lineageos.jelly", 1000, selfPkg, selfUid, snap),
+        )
+        assertEquals("rom", p.hiddenReason("org.lineageos.jelly", 1000, selfPkg, selfUid, snap))
+        assertEquals("list", p.hiddenReason("com.other.app", null, selfPkg, selfUid, snap))
+        assertNull(p.hiddenReason("org.lineageos.updater", 1000, selfPkg, selfUid, snap))    }
+
+    @Test
+    fun unromDoesNotBypassTheProtectList() {
+        // 放开 ROM 层 ≠ 从保护名单里豁免：同一个包既在名单里又在 unrom 里，仍然要被藏
+        val snap = p.parse("version=1\narmed=yes\nhide=org.lineageos.jelly\nunrom=org.lineageos.jelly\n")
+        assertTrue(
+            "unrom 只关掉 ROM 层，保护名单照旧",
+            p.isHidden("org.lineageos.jelly", 10500, selfPkg, selfUid, snap),
+        )
     }
 
     @Test
