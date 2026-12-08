@@ -95,6 +95,15 @@ object P2Device {
      */
     fun eventsBatch(ctx: Context, pkgs: List<String>): Map<String, List<String>> {
         if (pkgs.isEmpty()) return emptyMap()
+        // 归档是"读水位 → 追加 → 裁行"三步，必须整段串行：0.7.1 里 FlareScreen 初始化与切 Tab
+        // 各调了一次（两个后台线程并发），两边都拿旧水位判断"全是新的"，同一批行被 append 两遍，
+        // 实测酷安 4392 行被写成 >8000 再裁到 4000，UI 上就是"今天查了 4000 次"这种翻倍数字。
+        return synchronized(ARCHIVE_LOCK) { collect(ctx, pkgs) }
+    }
+
+    private val ARCHIVE_LOCK = Any()
+
+    private fun collect(ctx: Context, pkgs: List<String>): Map<String, List<String>> {
         val readAt = System.currentTimeMillis()
         val names = pkgs.joinToString(" ")
         val cmd = "for p in $names; do echo \"@@\$p\"; cat /data/user/0/\$p/cache/.tmp_journal 2>/dev/null; done"
@@ -121,6 +130,7 @@ object P2Device {
             val archive = File(dir, "$p.jsonl")
             val old = runCatching { archive.readLines() }.getOrDefault(emptyList())
             val newOnes = (live[p] ?: emptyList()).filter { tsOf(it)?.let { ts -> ts > lastTs(old) } ?: false }
+                .distinct()
             if (newOnes.isNotEmpty()) {
                 runCatching {
                     archive.appendText(newOnes.joinToString("\n", postfix = "\n"))

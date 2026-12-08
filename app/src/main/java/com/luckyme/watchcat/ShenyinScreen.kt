@@ -5,15 +5,17 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.luckyme.watchcat.xposed.PkgPolicy
 
 /**
  * 「神隐」页（0.7.0 的默认页，也是整个功能的主入口）。
  *
- * 两个方块，没有开关：
+ * 三个方块，没有开关：
  *   · 保护名单 —— 不想被别人看见的应用（落 `hideList`）；
- *   · 风险名单 —— 会去翻你手机装了什么的应用（落框架 scope）。
+ *   · 风险名单 —— 会去翻你手机装了什么的应用（落框架 scope）；
+ *   · 系统默认隐藏 —— ROM 自带包（`org.lineageos.*` 等），默认挡着，可逐个放开（落 `unrom`，0.7.2）。
  *
- * 两个都非空才生效；任一为空就什么都没发生。状态行把这件事写成人话，
+ * 保护名单与风险名单都非空才生效；系统默认隐藏跟着保护名单一起生效。状态行把这件事写成人话，
  * 因为"我明明配了为什么没效果"是这类工具最常见的误解。
  */
 class ShenyinScreen(private val act: MainActivity) {
@@ -21,11 +23,17 @@ class ShenyinScreen(private val act: MainActivity) {
     private val root = Ui.col(act)
     private val protectCount = Ui.tv(act, "0 个", 13f, Ui.MUTED, bold = true)
     private val riskCount = Ui.tv(act, "0 个", 13f, Ui.MUTED, bold = true)
+    private val romCount = Ui.tv(act, "0 个", 13f, Ui.MUTED, bold = true)
     private val statusText = Ui.tv(act, "", 12.5f, Ui.MUTED)
     private val subHint = Ui.tv(act, "", 11f, Ui.FAINT)
 
     private var hide: Set<String> = emptySet()
     private var risk: Set<String> = emptySet()
+    /** ROM 特征包全集（这台机器上真实装着的）。 */
+    private var romAll: Set<String> = emptySet()
+    /** ROM 例外名单：用户逐个放开的。 */
+    private var unrom: Set<String> = emptySet()
+    private var romLayerOn = true
     private var loaded = false
 
     init {
@@ -57,6 +65,8 @@ class ShenyinScreen(private val act: MainActivity) {
         body.addView(block("保护名单", "不想被别人看见的应用", protectCount, PickerScreen.Mode.PROTECT))
         body.addView(Ui.spacer(act, 10))
         body.addView(block("风险名单", "会去翻你手机装了什么的应用", riskCount, PickerScreen.Mode.RISK))
+        body.addView(Ui.spacer(act, 10))
+        body.addView(block("系统默认隐藏", "ROM 自带应用 · 默认挡着，可逐个放开", romCount, PickerScreen.Mode.ROM))
 
         body.addView(Ui.spacer(act, 14))
         statusText.setPadding(0, 0, 0, 0)
@@ -106,7 +116,11 @@ class ShenyinScreen(private val act: MainActivity) {
     }
 
     private fun openPicker(mode: PickerScreen.Mode) {
-        val selected = if (mode == PickerScreen.Mode.PROTECT) hide else risk
+        val selected = when (mode) {
+            PickerScreen.Mode.PROTECT -> hide
+            PickerScreen.Mode.RISK -> risk
+            PickerScreen.Mode.ROM -> if (romLayerOn) romAll - unrom else emptySet()
+        }
         val picker = PickerScreen(act, mode, selected) { picked -> apply(mode, picked) }
         act.pushOverlay(picker.view())
     }
@@ -114,9 +128,20 @@ class ShenyinScreen(private val act: MainActivity) {
     fun refresh() {
         act.bg {
             val h = runCatching { P2Store.hideSet(act) }.getOrDefault(emptySet())
+            val u = runCatching { P2Store.unromSet(act) }.getOrDefault(emptySet())
+            val romFlag = runCatching { P2Store.readScheme(act)?.rom }.getOrNull() ?: true
+            val all = runCatching {
+                act.packageManager.getInstalledApplications(0)
+                    .map { it.packageName }
+                    .filter { PkgPolicy.isRomFeature(it) }
+                    .toSet()
+            }.getOrDefault(emptySet())
             val r = runCatching { P2Device.riskList() }.getOrNull()
             act.ui {
                 hide = h
+                unrom = u
+                romLayerOn = romFlag
+                romAll = all
                 loaded = true
                 if (r != null) risk = r.toSet()
                 renderCounts()
@@ -128,6 +153,7 @@ class ShenyinScreen(private val act: MainActivity) {
     private fun renderCounts() {
         countIn(protectCount, hide.size)
         countIn(riskCount, risk.size)
+        countIn(romCount, if (romLayerOn) (romAll - unrom).size else 0)
     }
 
     /** 数字变了才做一次轻微强调（§10），不做滚动计数。 */
@@ -146,9 +172,10 @@ class ShenyinScreen(private val act: MainActivity) {
     }
 
     private fun renderStatus() {
+        val romNote = if (romLayerOn && unrom.isNotEmpty()) "（ROM 自带里放开了 ${unrom.size} 个）" else ""
         when {
             hide.isEmpty() -> {
-                statusText.text = "还没有保护名单，什么都没藏"
+                statusText.text = "还没有保护名单，什么都没藏${if (romLayerOn) "（ROM 默认隐藏也跟着不生效）" else ""}"
                 statusText.setTextColor(Ui.MUTED)
                 subHint.text = ""
             }
@@ -158,24 +185,39 @@ class ShenyinScreen(private val act: MainActivity) {
                 subHint.text = ""
             }
             else -> {
-                statusText.text = "已生效 · ${risk.size} 个风险应用看不到 ${hide.size} 个保护应用"
+                val romPart = if (romLayerOn) " · 另挡 ${(romAll - unrom).size} 个 ROM 自带" else ""
+                statusText.text = "已生效 · ${risk.size} 个风险应用看不到 ${hide.size} 个保护应用$romPart$romNote"
                 statusText.setTextColor(Ui.ACCENT)
                 subHint.text = "正在运行的风险应用需重启后生效"
             }
         }
     }
 
-    /** 保存：先算互斥，再各自落库（保护=hideList，风险=scope）。失败要把失败原因说到脸上。 */
+    /** 保存：先算互斥，再各自落库（保护=hideList，风险=scope，ROM 例外=unrom）。失败要把失败原因说到脸上。 */
     private fun apply(mode: PickerScreen.Mode, picked: Set<String>) {
         act.bg {
             val curHide = runCatching { P2Store.hideSet(act) }.getOrDefault(emptySet())
+            val curUnrom = runCatching { P2Store.unromSet(act) }.getOrDefault(emptySet())
             val curRisk = runCatching { P2Device.riskList() }.getOrNull()?.toSet()
             val msgs = ArrayList<String>()
+
+            if (mode == PickerScreen.Mode.ROM) {
+                // 勾上＝继续隐藏，取消勾＝放开。放开集合 = 全集 - 勾上的
+                val nextUnrom = (romAll - picked)
+                val save = P2Store.saveScheme(act, curHide, rom = romLayerOn, unrom = nextUnrom)
+                msgs.add(
+                    if (!save.ok) save.msg
+                    else "已保存：默认隐藏 ${picked.size} 个 · 放开 ${nextUnrom.size} 个",
+                )
+                act.ui { act.toast(msgs.joinToString(" · ")); refresh() }
+                return@bg
+            }
 
             if (mode == PickerScreen.Mode.PROTECT) {
                 // 互斥：这次加进保护名单的包，如果原本在风险名单里，必须移出去
                 val overlap = picked.filter { it in (curRisk ?: emptySet()) }.toSet()
-                val save = P2Store.saveScheme(act, picked)
+                // rom/unrom 原样带回去：改保护名单不该顺手把 ROM 例外清空
+                val save = P2Store.saveScheme(act, picked, rom = romLayerOn, unrom = curUnrom)
                 msgs.add(save.msg)
                 if (overlap.isNotEmpty()) {
                     msgs.add("已从风险名单移除 ${overlap.size} 个")
@@ -188,7 +230,7 @@ class ShenyinScreen(private val act: MainActivity) {
             } else {
                 // 互斥：这次选进风险名单的包，如果原本在保护名单里，必须移出去
                 val overlap = picked.filter { it in curHide }.toSet()
-                val save = P2Store.saveScheme(act, curHide - overlap)
+                val save = P2Store.saveScheme(act, curHide - overlap, rom = romLayerOn, unrom = curUnrom)
                 msgs.add(if (overlap.isEmpty()) "保护名单未变" else "已从保护名单移除 ${overlap.size} 个")
                 if (!save.ok) msgs.add(save.msg)
                 msgs.add(P2Device.setScope(picked).msg)

@@ -14,19 +14,23 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import com.luckyme.watchcat.xposed.PkgPolicy
 
 /**
- * 名单选择器（保护名单 / 风险名单共用一套）。
+ * 名单选择器（保护名单 / 风险名单 / ROM 默认隐藏共用一套）。
  *
  * 规则（§5）：
  *   1. 整行点击切换勾选，不要求点中小方块；
  *   2. 已入选的默认勾上；取消 = 移出，确定时统一提交；
- *   3. 「系统应用」开关默认关；
+ *   3. 「系统应用」开关默认关（ROM 模式没有这个开关，那一层全是系统包）；
  *   4. 保护名单不硬禁任何应用，桌面/输入法/WebView 只给橙字提示；
  *   5. 风险名单硬禁三类：`system`（内部项，不出现）、当前桌面、`uid<10000`；
  *   6. 两个名单互斥（由 [ShenyinScreen] 在保存时执行）；
  *   7. 确定 → 回神隐页，数字更新，弹状态提示；
  *   8. 返回 = 直接关，丢弃草稿，不弹确认。
+ *
+ * 0.7.2 起多了第三种 [Mode.ROM]：**勾上 = 继续默认隐藏，取消勾 = 把这个 ROM 包放开（写进 `unrom`）**。
+ * 它不做互斥：ROM 例外名单只描述"这一层要不要挡这个包"，跟保护名单是两回事。
  */
 class PickerScreen(
     private val act: MainActivity,
@@ -35,7 +39,7 @@ class PickerScreen(
     private val onConfirm: (Set<String>) -> Unit,
 ) {
 
-    enum class Mode { PROTECT, RISK }
+    enum class Mode { PROTECT, RISK, ROM }
 
     private val root = Ui.col(act)
     private val list = ListView(act)
@@ -81,7 +85,11 @@ class PickerScreen(
         head.addView(Ui.button(act, "‹ 神隐") { act.popOverlay() })
         val title = Ui.tv(
             act,
-            if (mode == Mode.PROTECT) "加入保护名单" else "选择风险应用",
+            when (mode) {
+                Mode.PROTECT -> "加入保护名单"
+                Mode.RISK -> "选择风险应用"
+                Mode.ROM -> "默认隐藏的系统应用"
+            },
             16f,
             Ui.TEXT,
             bold = true,
@@ -113,12 +121,20 @@ class PickerScreen(
         root.addView(Ui.spacer(act, 8))
 
         val filterRow = Ui.row(act)
-        filterRow.addView(Ui.tv(act, "系统应用", 11.5f, Ui.MUTED), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        filterRow.addView(Ui.switchView(act, showSystem) {
-            showSystem = it
-            applyFilter()
-        })
-        root.addView(filterRow)
+        if (mode == Mode.ROM) {
+            filterRow.addView(
+                Ui.tv(act, "勾上＝继续隐藏，取消勾＝放开给风险应用", 11.5f, Ui.MUTED),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            root.addView(filterRow)
+        } else {
+            filterRow.addView(Ui.tv(act, "系统应用", 11.5f, Ui.MUTED), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            filterRow.addView(Ui.switchView(act, showSystem) {
+                showSystem = it
+                applyFilter()
+            })
+            root.addView(filterRow)
+        }
         root.addView(Ui.spacer(act, 4))
 
         emptyText.setPadding(0, Ui.dp(act, 6), 0, 0)
@@ -135,7 +151,13 @@ class PickerScreen(
         val bottom = Ui.col(act)
         bottom.setPadding(0, Ui.dp(act, 10), 0, Ui.dp(act, 12))
         bottom.addView(confirmBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(act, 44)))
-        val hint = Ui.tv(act, "正在运行的风险应用需重启后生效", 10.5f, Ui.FAINT)
+        val hint = Ui.tv(
+            act,
+            if (mode == Mode.ROM) "放开后对风险应用可见；正在运行的需重启该应用生效"
+            else "正在运行的风险应用需重启后生效",
+            10.5f,
+            Ui.FAINT,
+        )
         hint.gravity = Gravity.CENTER
         hint.setPadding(0, Ui.dp(act, 6), 0, 0)
         bottom.addView(hint)
@@ -145,9 +167,15 @@ class PickerScreen(
     }
 
     private fun updatePicked() {
-        pickedText.text = "已选 ${selected.size} 个"
-        confirmBtn.text = "确定（${selected.size}）"
-        confirmBtn.setTextColor(if (selected.isEmpty()) Ui.MUTED else Ui.ACCENT)
+        if (mode == Mode.ROM) {
+            val total = all.size
+            pickedText.text = "隐藏 ${selected.size} / 放开 ${(total - selected.size).coerceAtLeast(0)}"
+            confirmBtn.text = "确定（隐藏 ${selected.size}）"
+        } else {
+            pickedText.text = "已选 ${selected.size} 个"
+            confirmBtn.text = "确定（${selected.size}）"
+        }
+        confirmBtn.setTextColor(if (selected.isEmpty() && mode != Mode.ROM) Ui.MUTED else Ui.ACCENT)
     }
 
     private fun load() {
@@ -162,6 +190,7 @@ class PickerScreen(
             for (ai in apps) {
                 val pkg = ai.packageName
                 if (pkg == selfPkg || pkg == "system") continue
+                if (mode == Mode.ROM && !PkgPolicy.isRomFeature(pkg)) continue
                 val system = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                 val label = runCatching { ai.loadLabel(pm).toString() }.getOrDefault(pkg)
                 val blocked = when {
@@ -169,14 +198,16 @@ class PickerScreen(
                     mode == Mode.RISK && ai.uid < 10000 -> "系统骨架（uid ${ai.uid}）· 注入系统应用不生效"
                     else -> null
                 }
-                val warn = if (mode == Mode.PROTECT) {
-                    when {
+                val warn = when (mode) {
+                    Mode.PROTECT -> when {
                         pkg == h -> "当前桌面 · 藏了它，桌面上看不到这些应用图标"
                         pkg == i -> "当前输入法 · 藏了它，风险应用里可能没有键盘"
                         pkg == w -> "当前 WebView · 藏了它，内嵌网页可能打不开"
                         else -> null
                     }
-                } else null
+                    Mode.ROM -> if (pkg == h) "当前桌面 · 放开它，风险应用能直接看到桌面包名" else null
+                    else -> null
+                }
                 rows += Entry(pkg, label, ai.uid, system, blocked, warn)
             }
             val sorted = rows.sortedWith(compareBy({ it.system }, { it.label.lowercase() }))
@@ -191,10 +222,11 @@ class PickerScreen(
     private fun applyFilter() {
         val q = query
         shown = all.filter { e ->
-            (showSystem || !e.system) &&
+            (mode == Mode.ROM || showSystem || !e.system) &&
                 (q.isEmpty() || e.label.lowercase().contains(q) || e.pkg.lowercase().contains(q))
         }
         emptyText.text = when {
+            all.isEmpty() && mode == Mode.ROM -> "本机没有 ROM 自带应用（这一层只认 LineageOS 的包名）"
             all.isEmpty() -> "正在读取应用列表…"
             shown.isEmpty() && !query.isEmpty() -> "没有匹配「$query」的应用"
             shown.isEmpty() -> "当前开关下没有可显示的应用"

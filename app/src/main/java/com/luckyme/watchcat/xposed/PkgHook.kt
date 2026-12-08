@@ -292,17 +292,18 @@ object PkgHook {
             val raw = chain.proceed()
             val uid = pkgUidOf(raw)
             if (!safelyHidden(argPkg, uid, ctx, snap)) return filter(chain, name, raw, ctx, snap)
+            val why = whyOf(argPkg, uid, ctx, snap)
             when {
                 name in NULL_NAMES -> {
-                    audit(ctx, name, argPkg, "null")
+                    audit(ctx, name, argPkg, "null", why)
                     return null
                 }
                 name in NNF_NAMES -> {
-                    audit(ctx, name, argPkg, "nnf")
+                    audit(ctx, name, argPkg, "nnf", why)
                     throw PackageManager.NameNotFoundException(argPkg)
                 }
                 name in IAE_NAMES -> {
-                    audit(ctx, name, argPkg, "iae")
+                    audit(ctx, name, argPkg, "iae", why)
                     throw IllegalArgumentException(
                         (if (name == "getComponentEnabledSetting") "Unknown component: " else "Unknown package: ") + argPkg
                     )
@@ -316,7 +317,7 @@ object PkgHook {
         // 全量采集：没命中也要留一行（开发期用来定噪音库）。列表类没有单一目标，记成扫描。
         if (collectAll(ctx)) {
             val t = argPkg ?: if (name in LIST_NAMES || name in QUERY_NAMES) "*" else null
-            if (t != null) audit(ctx, name, t, "allow")
+            if (t != null) audit(ctx, name, t, "allow", "allow")
         }
         return out
     }
@@ -345,7 +346,7 @@ object PkgHook {
             name in RESOLVE_NAMES -> {
                 val p = pkgOf(raw)
                 if (p != null && safelyHidden(p, pkgUidOf(raw), ctx, snap)) {
-                    audit(ctx, name, p, "null")
+                    audit(ctx, name, p, "null", whyOf(p, pkgUidOf(raw), ctx, snap))
                     null
                 } else {
                     raw
@@ -370,7 +371,7 @@ object PkgHook {
             if (p != null && safelyHidden(p, pkgUidOf(item), ctx, snap)) {
                 removed++
                 // 每条被剔的包单独记一行：照明弹的「保护应用」要按"被查的人"聚合，只记总数没法定位
-                audit(ctx, name, p, "filter")
+                audit(ctx, name, p, "filter", whyOf(p, pkgUidOf(item), ctx, snap))
                 continue
             }
             kept.add(item)
@@ -388,7 +389,7 @@ object PkgHook {
             val p = e as? String
             if (p != null && safelyHidden(p, uid, ctx, snap)) {
                 removed++
-                audit(ctx, "getPackagesForUid", p, "filter")
+                audit(ctx, "getPackagesForUid", p, "filter", whyOf(p, uid, ctx, snap))
             } else if (p != null) {
                 kept.add(p)
             }
@@ -406,7 +407,7 @@ object PkgHook {
             if (safelyHidden(p, null, ctx, snap)) {
                 try {
                     arr[i] = null
-                    audit(ctx, "getNamesForUids", p, "filter")
+                    audit(ctx, "getNamesForUids", p, "filter", whyOf(p, null, ctx, snap))
                 } catch (t: Throwable) {
                     // 个别运行时对 String[] 写 null 也可能抛，忽略单项
                 }
@@ -445,7 +446,7 @@ object PkgHook {
                 activities.removeAt(i)
                 if (i < filters.size) filters.removeAt(i)
                 removed++
-                audit(ctx, "getPreferredActivities", cn.packageName, "filter")
+                audit(ctx, "getPreferredActivities", cn.packageName, "filter", whyOf(cn.packageName, null, ctx, snap))
             } else {
                 i++
             }
@@ -486,6 +487,16 @@ object PkgHook {
         false
     }
 
+    /**
+     * 命中原因（0.7.2）：ROM 默认隐藏层 vs 用户保护名单。照明弹靠它把"涉及 67 个保护应用"
+     * 这种虚高数字拆开。算不出来就退回 `list`——宁可归错一层，也不要丢一条证据。
+     */
+    private fun whyOf(pkg: String?, pkgUid: Int?, ctx: Ctx, snap: PkgPolicy.Snapshot): String = try {
+        PkgPolicy.hiddenReason(pkg, pkgUid, ctx.selfPkg, ctx.selfUid, snap) ?: PkgPolicy.REASON_LIST
+    } catch (t: Throwable) {
+        PkgPolicy.REASON_LIST
+    }
+
     // ---- 审计（证据） ---------------------------------------------------------------
 
     private fun collectLevel(ctx: Ctx): String = try {
@@ -508,15 +519,15 @@ object PkgHook {
      * 行格式（照明弹的解析依赖它，改字段必须同步 `Events.parse`）：
      * `ts=<ms> pkg=<调用方> api=<方法> target=<被查包> act=<结果> n=<次数> kind=<single|scan> pid=<pid> module=<ver>`
      */
-    private fun audit(ctx: Ctx, api: String, target: String, act: String) {
+    private fun audit(ctx: Ctx, api: String, target: String, act: String, why: String = PkgPolicy.REASON_LIST) {
         try {
             when (collectLevel(ctx)) {
                 "off" -> return
                 "all" -> {
-                    AllBuf.add(ctx.selfPkg, ctx.selfUid, api, target, act, kindOf(api))
+                    AllBuf.add(ctx.selfPkg, ctx.selfUid, api, target, act, kindOf(api), why)
                         ?.let { writeEvents(ctx, it) }
                 }
-                else -> writeEvents(ctx, listOf(Rec(System.currentTimeMillis(), ctx.selfPkg, ctx.selfUid, api, target, act, 1, kindOf(api))))
+                else -> writeEvents(ctx, listOf(Rec(System.currentTimeMillis(), ctx.selfPkg, ctx.selfUid, api, target, act, 1, kindOf(api), why)))
             }
         } catch (t: Throwable) {
             // 写不进就吞掉（L10.4 / L15.2），证据缺失不影响业务
@@ -538,6 +549,8 @@ object PkgHook {
         val act: String,
         var n: Int,
         val kind: String,
+        /** 0.7.2：`list`＝撞保护名单，`rom`＝撞 ROM 默认隐藏层，`allow`＝全量采集里没撞。 */
+        val why: String = PkgPolicy.REASON_LIST,
     )
 
     private fun writeEvents(ctx: Ctx, recs: List<Rec>) {
@@ -555,6 +568,7 @@ object PkgHook {
                 append(" act=").append(r.act)
                 append(" n=").append(r.n)
                 append(" kind=").append(r.kind)
+                append(" why=").append(r.why)
                 append(" module=").append(BuildConfig.VERSION_NAME)
                 append('\n')
             }
@@ -627,14 +641,14 @@ object PkgHook {
         private var lastFlush = System.currentTimeMillis()
 
         @Synchronized
-        fun add(caller: String, uid: Int, api: String, target: String, act: String, kind: String): List<Rec>? {
-            val key = "$caller|$api|$target|$act"
+        fun add(caller: String, uid: Int, api: String, target: String, act: String, kind: String, why: String): List<Rec>? {
+            val key = "$caller|$api|$target|$act|$why"
             val old = map[key]
             if (old != null) {
                 old.n++
                 return null
             }
-            map[key] = Rec(System.currentTimeMillis(), caller, uid, api, target, act, 1, kind)
+            map[key] = Rec(System.currentTimeMillis(), caller, uid, api, target, act, 1, kind, why)
             return if (map.size >= 64) drain() else null
         }
 

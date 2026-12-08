@@ -122,12 +122,15 @@ class FlareScreen(private val act: MainActivity) {
         }
         val today = list.filter { sameDay(it.ts, now) && it.hit }
         val callers = today.map { it.caller }.toSet()
-        val targets = today.map { it.target }.toSet()
+        val listed = today.filter { !it.rom }
+        val romHits = today.filter { it.rom }
+        val targets = listed.map { it.target }.toSet()
         summary.setTextColor(if (today.isEmpty()) Ui.MUTED else Ui.TEXT)
-        summary.text = if (today.isEmpty()) {
-            "今天还没有应用来翻过"
-        } else {
-            "今天 ${callers.size} 个风险应用查了 ${today.sumOf { it.n }} 次，涉及 ${targets.size} 个保护应用"
+        summary.text = when {
+            today.isEmpty() -> "今天还没有应用来翻过"
+            targets.isEmpty() -> "今天 ${callers.size} 个风险应用查了 ${today.sumOf { it.n }} 次，撞的全是 ROM 自带应用（不占保护名单）"
+            else -> "今天 ${callers.size} 个风险应用查了 ${listed.sumOf { it.n }} 次，涉及 ${targets.size} 个保护应用" +
+                if (romHits.isNotEmpty()) "，另有 ${romHits.sumOf { it.n }} 次撞的是 ROM 自带应用" else ""
         }
     }
 
@@ -250,6 +253,9 @@ class FlareScreen(private val act: MainActivity) {
                             title,
                             listOf(
                                 "被 ${r.d.callers.size} 个应用查过 ${r.d.times} 次",
+                                "方法：" + r.d.methods.entries.sortedByDescending { it.value }
+                                    .joinToString("、") { "${it.key} ×${it.value}" },
+                                "首次：${timeOf(r.d.firstTs)}　最近：${timeOf(r.d.lastTs)}",
                                 "查它的应用：" + r.d.callers.joinToString("、") { labelOf(it) },
                             ),
                         )
@@ -258,7 +264,8 @@ class FlareScreen(private val act: MainActivity) {
                 is Row.Item -> {
                     pkg = r.e.caller
                     title = labelOf(pkg) + " → " + labelOf(r.e.target)
-                    sub = r.e.api + " · " + actName(r.e.act) + if (r.e.kind == "scan") " · 枚举扫描" else " · 单点确认"
+                    sub = r.e.api + " · " + actName(r.e.act) + if (r.e.kind == "scan") " · 枚举扫描" else " · 单点确认" +
+                        if (r.e.rom) " · ROM 自带" else ""
                     time = timeOf(r.e.ts)
                     row.setOnClickListener {
                         openDetail(
@@ -268,6 +275,7 @@ class FlareScreen(private val act: MainActivity) {
                                 "调用方：${labelOf(r.e.caller)}（${r.e.caller}）",
                                 "被查：${labelOf(r.e.target)}（${r.e.target}）",
                                 "方法：${r.e.api}　" + (if (r.e.kind == "scan") "枚举扫描" else "单点确认"),
+                                "被挡原因：" + (if (r.e.rom) "ROM 自带应用 · 系统默认隐藏层挡的" else "你的保护名单"),
                                 "结果：${actName(r.e.act)}",
                             ),
                         )

@@ -53,8 +53,13 @@ object P2Store {
     /**
      * 一份保护名单。**没有 `armed`**——名单非空即生效，这是"配置了但没启用"在数据模型上消失的关键。
      * `rom` 是内建 ROM 特征包层，跟着名单一起开关：名单空 → 整份不生效，ROM 层也不生效。
+     * `unrom` 是 0.7.2 的 ROM 例外名单：从默认隐藏里逐个放开，不影响 [hide] 与 [rom] 的整层状态。
      */
-    data class Scheme(val hide: Set<String> = emptySet(), val rom: Boolean = true)
+    data class Scheme(
+        val hide: Set<String> = emptySet(),
+        val rom: Boolean = true,
+        val unrom: Set<String> = emptySet(),
+    )
 
     fun textScheme(s: Scheme): String = buildString {
         append("# WatchCat 保护名单（由 App 生成，勿手改）\n")
@@ -63,17 +68,21 @@ object P2Store {
         append("mode=hide\n")
         append("hide=").append(s.hide.sorted().joinToString(",")).append('\n')
         append("rom=").append(if (s.hide.isNotEmpty() && s.rom) "yes" else "no").append('\n')
+        append("unrom=").append(s.unrom.sorted().joinToString(",")).append('\n')
     }
 
     /** 没配过返回 null（不拿一份"看起来正常"的空名单骗页面）。 */
     fun readScheme(ctx: Context): Scheme? {
         val text = runCatching { prefs(ctx).getString(KEY_LIST, null) }.getOrNull() ?: return null
         val snap = PkgPolicy.parse(text)
-        return Scheme(snap.hide, snap.rom)
+        return Scheme(snap.hide, snap.rom, snap.unrom)
     }
 
     /** 只要名单本身（页面算状态行用）；读不到就是空集合。 */
     fun hideSet(ctx: Context): Set<String> = runCatching { readScheme(ctx)?.hide }.getOrNull() ?: emptySet()
+
+    /** ROM 例外名单；读不到就是空集合（＝一个都没放开）。 */
+    fun unromSet(ctx: Context): Set<String> = runCatching { readScheme(ctx)?.unrom }.getOrNull() ?: emptySet()
 
     data class Save(val ok: Boolean, val msg: String)
 
@@ -81,11 +90,16 @@ object P2Store {
      * 保存 + 回读校验。只信读回来的内容——remote prefs 的 `apply()` 是异步的，
      * 光看返回值等于自欺。回读不符就当失败，页面不许显示"已生效"。
      */
-    fun saveScheme(ctx: Context, hide: Set<String>, rom: Boolean = true): Save {
+    fun saveScheme(
+        ctx: Context,
+        hide: Set<String>,
+        rom: Boolean = true,
+        unrom: Set<String> = emptySet(),
+    ): Save {
         if (!isRemote()) {
             return Save(false, "框架未连接：远程 prefs 不可用，名单没有下发（先确认 Vector 在运行、模块已启用）")
         }
-        val body = textScheme(Scheme(hide, rom))
+        val body = textScheme(Scheme(hide, rom, unrom))
         val p = prefs(ctx).edit().putString(KEY_LIST, body)
         if (!p.commit()) return Save(false, "写入失败：框架拒绝了这次 commit")
         val back = runCatching { prefs(ctx).getString(KEY_LIST, null) }.getOrNull()
