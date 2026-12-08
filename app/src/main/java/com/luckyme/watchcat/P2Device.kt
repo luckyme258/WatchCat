@@ -1,5 +1,8 @@
 package com.luckyme.watchcat
 
+import android.content.Context
+import java.io.File
+
 /**
  * P2 的设备侧动作：读/写框架 scope、批量读事件。
  *
@@ -77,27 +80,78 @@ object P2Device {
     }
 
     /**
-     * 一次 su 批量读多个目标的事件（照明弹整页刷新用）。
+     * 一次 su 批量归集多个目标的事件（照明弹整页刷新用）。
      *
      * 纪律：**禁止逐条 su**（一次 fork 一个 root shell 的代价会被列表放大）——
-     * 一条 `su -M -c` 里用 shell 循环把这些文件依次 cat 出来，用 `@@<pkg>` 分隔。
+     * 一条 `su -M -c` 里用 shell 循环读所有目标，用 `@@<pkg>` 分隔。
+     *
+     * 0.7.1 的隐身做法（见 `docs/工单池.md` §14）：
+     *   1. 钩子只把事件写在目标应用自己的 `cache/.tmp_journal`（中性名 + cache 目录）；
+     *   2. 这里**只读不写**：真机实测 KernelSU 的 `su -M` 对别的应用目录只有读权限，
+     *      写/删一律 Permission denied（`ksu:s0` 被 SELinux 拦住），所以"读完清空"必须由
+     *      钩子自己做——归集完成后往模块 prefs 写 `ack=<读的时刻>`，钩子按水位裁掉已搬走的行；
+     *   3. 历史搬进**我们自己**的 `files/ev/<pkg>.jsonl`（App 自己的 uid 能写，风险应用看不到），
+     *      按时间戳去重后追加，超过 8000 行裁回 4000 行。
      */
-    fun eventsBatch(pkgs: List<String>): Map<String, List<String>> {
+    fun eventsBatch(ctx: Context, pkgs: List<String>): Map<String, List<String>> {
         if (pkgs.isEmpty()) return emptyMap()
+        val readAt = System.currentTimeMillis()
         val names = pkgs.joinToString(" ")
-        val cmd = "for p in $names; do echo \"@@\$p\"; cat /data/user/0/\$p/files/watchcat.p2.events.jsonl 2>/dev/null; done"
+        val cmd = "for p in $names; do echo \"@@\$p\"; cat /data/user/0/\$p/cache/.tmp_journal 2>/dev/null; done"
         val r = Shell.suMount(cmd, 20_000)
-        if (r.output.isBlank()) return emptyMap()
-        val out = LinkedHashMap<String, MutableList<String>>()
+
+        val live = LinkedHashMap<String, MutableList<String>>()
         var cur: MutableList<String>? = null
         for (line in r.output.lineSequence()) {
             if (line.startsWith("@@")) {
-                cur = out.getOrPut(line.removePrefix("@@").trim()) { mutableListOf() }
+                cur = live.getOrPut(line.removePrefix("@@").trim()) { mutableListOf() }
             } else if (line.isNotBlank()) {
                 cur?.add(line)
             }
         }
-        return out
+
+        val merged = LinkedHashMap<String, List<String>>()
+        val dir = File(ctx.filesDir, "ev")
+        try {
+            dir.mkdirs()
+        } catch (t: Throwable) {
+            // 归档失败就只给实时内容，UI 仍在可用范围
+        }
+        for (p in pkgs) {
+            val archive = File(dir, "$p.jsonl")
+            val old = runCatching { archive.readLines() }.getOrDefault(emptyList())
+            val newOnes = (live[p] ?: emptyList()).filter { tsOf(it)?.let { ts -> ts > lastTs(old) } ?: false }
+            if (newOnes.isNotEmpty()) {
+                runCatching {
+                    archive.appendText(newOnes.joinToString("\n", postfix = "\n"))
+                    val all = archive.readLines()
+                    if (all.size > 8000) {
+                        archive.writeText(all.takeLast(4000).joinToString("\n", postfix = "\n"))
+                    }
+                }
+            }
+            val all = runCatching { archive.readLines() }.getOrDefault(emptyList())
+            merged[p] = all.takeLast(4000)
+        }
+        // 只有真读成功才推水位：su 失败/超时还写 ack，等于让钩子把没搬走的事件裁掉
+        if (r.ok) P2Store.setAck(ctx, readAt)
+        return merged
+    }
+
+    private fun tsOf(line: String): Long? {
+        if (!line.startsWith("ts=")) return null
+        val end = line.indexOf(' ')
+        val v = if (end < 0) line.substring(3) else line.substring(3, end)
+        return v.toLongOrNull()
+    }
+
+    private fun lastTs(lines: List<String>): Long {
+        var max = 0L
+        for (l in lines) {
+            val ts = tsOf(l) ?: continue
+            if (ts > max) max = ts
+        }
+        return max
     }
 
     /** 重启目标应用：force-stop 再拉起。拉不起来就如实报，不假装"已重启"。 */

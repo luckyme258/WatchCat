@@ -16,8 +16,9 @@ import java.util.Locale
 /**
  * 「照明弹」页：谁在什么时候想查什么。
  *
- * 数据只有一种来源——钩子写在风险应用私有目录里的 `watchcat.p2.events.jsonl`，
- * 一次 `su -M` 批量读（[P2Device.eventsBatch]）。**打开页面才刷新**，不是常驻监听；
+ * 数据只有一种来源：钩子写在风险应用 `cache/.tmp_journal` 里的即时行，归集时立刻抄进
+ * 我们自己的 `files/ev/<pkg>.jsonl` 并把源文件清空（[P2Device.eventsBatch]），所以
+ * 对方目录里不留长期记录。**打开页面才刷新**，不是常驻监听；
  * "发生即提醒"是 WC-02，不在这一页。
  *
  * 三个 chip 是同一份日志的三种排法：
@@ -100,7 +101,7 @@ class FlareScreen(private val act: MainActivity) {
         summary.text = "读取中…"
         act.bg {
             val risk = runCatching { P2Device.riskList() }.getOrNull()
-            val batch = if (risk == null) emptyMap() else runCatching { P2Device.eventsBatch(risk) }.getOrDefault(emptyMap())
+            val batch = if (risk == null) emptyMap() else runCatching { P2Device.eventsBatch(act, risk) }.getOrDefault(emptyMap())
             val all = ArrayList<Events.Event>()
             for (lines in batch.values) all.addAll(Events.parseAll(lines))
             val now = System.currentTimeMillis()

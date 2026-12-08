@@ -39,7 +39,8 @@ import java.lang.reflect.Modifier
  * 纪律：
  *   · 默认不生效：策略里 `armed=yes` 且名单非空才挂钩（L10.1）；
  *     0.6.1 起**不再要求 bootId 匹配**——名单是长期配置，重启不会失效；
- *   · 探针不受闸门影响：不管启用与否都写 `files/watchcat.p2.marker`（L17.2.1）；
+ *   · 探针不受闸门影响（L17.2.1），但只在 debug 包写，落点 `cache/.tmp_probe`
+ *     （0.7.1 起正式包不写、文件名不带自身字样，见 §14）；
  *   · fail-open：判定/过滤里任何异常都退回原逻辑（L10.4）；只有**明确判定要隐藏**时才抛契约异常；
  *   · 证据走 L15.2：钩子进程是应用 uid，只能写目标应用私有目录，由 App 用 su 归集；
  *   · 绝不隐藏调用者自己、自己同 uid 的包、uid<10000 的系统应用（`PkgPolicy` 里硬编码）。
@@ -53,13 +54,22 @@ object PkgHook {
     private const val GROUP = "p2"
     private const val CLS = "android.app.ApplicationPackageManager"
 
-    private const val F_MARKER = "watchcat.p2.marker"
-    private const val F_EVENTS = "watchcat.p2.events.jsonl"
-    private const val F_POLICY = "watchcat.p2.policy"
+    /** 0.7.1 起落点改成目标应用 `cache/` 下的中性名：不再出现 `watchcat` 字样（见文档 §14）。 */
+    private const val D_CACHE = "cache"
+    private const val F_PROBE = ".tmp_probe"
+    private const val F_JOURNAL = ".tmp_journal"
+
+    /** 0.7.0 的旧落点，只在本轮做一次性搬迁/清理时用。 */
+    private const val F_OLD_MARKER = "watchcat.p2.marker"
+    private const val F_OLD_EVENTS = "watchcat.p2.events.jsonl"
+    private const val F_OLD_POLICY = "watchcat.p2.policy"
 
     /** 0.7.0 的保护名单：所有被注入目标共用一份。 */
     private const val KEY_LIST = "hideList"
     private const val KEY_COLLECT = "collect"
+
+    /** App 归集完成的水位：`ack=<读的时刻>`，钩子据此裁掉已经搬走的旧行（§14）。 */
+    private const val KEY_ACK = "ack"
 
     private const val MAX_EVENT_BYTES = 1024L * 1024L
     private const val KEEP_EVENT_LINES = 4_000
@@ -67,6 +77,10 @@ object PkgHook {
     /** 进程内只装一次（不是跨进程状态，每个被注入进程各有一份）。 */
     @Volatile
     private var installed = false
+
+    /** 上次生效的 ack，避免每写一行都去 stat 一遍日志。 */
+    @Volatile
+    private var lastAck = 0L
 
     /** 列表面：返回 `List<PackageInfo>` / `List<ApplicationInfo>`，剔除即可。 */
     private val LIST_NAMES = setOf(
@@ -132,6 +146,37 @@ object PkgHook {
         LIST_NAMES + NNF_NAMES + IAE_NAMES + NULL_NAMES + QUERY_NAMES + RESOLVE_NAMES + UID_NAMES + PREFERRED_NAMES
 
     /**
+     * 一次性搬迁 0.7.0 的旧落点（都在目标应用 `files/` 下、名字自带 `watchcat`）：
+     *
+     *   · `watchcat.p2.events.jsonl` → 现在的 `cache/.tmp_journal`（保留历史，不丢事件）；
+     *   · `watchcat.p2.policy` / `watchcat.p2.marker` → 直接删（前者已无读取通道，后者只在 debug 写）。
+     *
+     * 只能在钩子（目标应用 uid）里做：root 侧 `su -M` 对这些目录只有读权限，删不动。
+     */
+    private fun migrateOldFiles(ctx: Ctx) {
+        try {
+            val dir = File(ctx.dataDir, "files")
+            val oldEvents = File(dir, F_OLD_EVENTS)
+            if (oldEvents.exists()) {
+                val dst = journal(ctx)
+                if (!dst.exists() || dst.length() == 0L) {
+                    if (!oldEvents.renameTo(dst)) {
+                        dst.appendText(oldEvents.readText())
+                        oldEvents.delete()
+                    }
+                } else {
+                    dst.appendText(oldEvents.readText())
+                    oldEvents.delete()
+                }
+            }
+            File(dir, F_OLD_POLICY).delete()
+            File(dir, F_OLD_MARKER).delete()
+        } catch (t: Throwable) {
+            // 搬不动就留着，不影响任何判定（这些文件已经不参与决策）
+        }
+    }
+
+    /**
      * 在目标应用进程的 `onPackageLoaded` 里调用。
      *
      * `appInfo.dataDir` 是唯一可靠的"自己私有目录"来源（工作资料/多用户都不用手算），
@@ -150,8 +195,9 @@ object PkgHook {
             selfUid = android.os.Process.myUid(),
             dataDir = dataDir,
             bootId = readBootId(),
-            source = Source(openPrefs(api), File("$dataDir/files/$F_POLICY")),
+            source = Source(openPrefs(api)),
         )
+        migrateOldFiles(ctx)
         val snap = ctx.source.current()
         val armed = PkgPolicy.enabled(snap)
 
@@ -496,7 +542,8 @@ object PkgHook {
 
     private fun writeEvents(ctx: Ctx, recs: List<Rec>) {
         if (recs.isEmpty()) return
-        val f = File("${ctx.dataDir}/files/$F_EVENTS")
+        val f = journal(ctx)
+        trimAcked(ctx, f)
         val text = buildString {
             for (r in recs) {
                 append("ts=").append(r.ts)
@@ -517,6 +564,58 @@ object PkgHook {
             val tail = f.readLines().takeLast(KEEP_EVENT_LINES)
             f.writeText(tail.joinToString("\n", postfix = "\n"))
         }
+    }
+
+    /**
+     * 事件落点：目标应用自己的 `cache/.tmp_journal`。
+     *
+     * 为什么不放 `files/`：`cache/` 是每个应用都有、系统随时会清、里面本来就有各种 `.tmp_*`
+     * 的目录，放一个中性名文件不值得单独怀疑；`files/` 里出现一个陌生名字反而显眼。
+     *
+     * 为什么截断由钩子自己做（而不是 App 用 su 去删）：真机实测 KernelSU 的 `su -M`
+     * 能给 root 读别人的文件，**写不进去**（`touch` 直接 Permission denied，SELinux
+     * 拦在 `ksu:s0`）。钩子本身跑在目标应用 uid 里，改自己的文件是合法操作。
+     */
+    private fun journal(ctx: Ctx): File {
+        val dir = File(ctx.dataDir, D_CACHE)
+        try {
+            if (!dir.exists()) dir.mkdirs()
+        } catch (t: Throwable) {
+            // 建不出来就让 appendText 自己失败，由调用方吞掉
+        }
+        return File(dir, F_JOURNAL)
+    }
+
+    /**
+     * App 归集完会在模块 prefs 里写 `ack=<读的时刻>`；这里只保留 `ts > ack` 的行。
+     *
+     * 用"时间戳水位"而不是"整份清空"：App 读完到 ack 落地之间有新事件进来时，
+     * 那些行的时间戳必然大于 ack，不会被误删。
+     */
+    private fun trimAcked(ctx: Ctx, f: File) {
+        try {
+            val ack = ctx.source.ack()
+            if (ack <= 0L || ack == lastAck) return
+            if (!f.exists() || f.length() == 0L) {
+                lastAck = ack
+                return
+            }
+            val kept = f.readLines().filter { line ->
+                val ts = tsOf(line)
+                ts == null || ts > ack
+            }
+            f.writeText(if (kept.isEmpty()) "" else kept.joinToString("\n", postfix = "\n"))
+            lastAck = ack
+        } catch (t: Throwable) {
+            // 截断失败不影响本行事件写入；下次 ack 变了会再试
+        }
+    }
+
+    private fun tsOf(line: String): Long? {
+        if (!line.startsWith("ts=")) return null
+        val end = line.indexOf(' ')
+        val v = if (end < 0) line.substring(3) else line.substring(3, end)
+        return v.toLongOrNull()
     }
 
     /**
@@ -568,14 +667,23 @@ object PkgHook {
         }.start()
     }
 
+    /**
+     * 探针：只给 debug 包用（联调核对注入是否成功），正式包一行都不写。
+     *
+     * 它原来写在 `files/watchcat.p2.marker`——名字自带项目名、位置在长期存储，
+     * 等于把"这台机器装了 WatchCat"写在目标应用自己家里。0.7.1 起改成
+     * `cache/.tmp_probe` 且 `BuildConfig.DEBUG` 才写。
+     */
     private fun writeMarker(ctx: Ctx, body: String) {
+        if (!BuildConfig.DEBUG) return
         val content = body +
             "\napp=" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")" +
             "\npid=" + android.os.Process.myPid() +
             "\ntimeMs=" + System.currentTimeMillis() + "\n"
         try {
-            File("${ctx.dataDir}/files").mkdirs()
-            File("${ctx.dataDir}/files/$F_MARKER").writeText(content)
+            val dir = File(ctx.dataDir, D_CACHE)
+            if (!dir.exists()) dir.mkdirs()
+            File(dir, F_PROBE).writeText(content)
         } catch (t: Throwable) {
             // 同上：证据失败不重试
         }
@@ -614,21 +722,19 @@ object PkgHook {
     )
 
     /**
-     * 策略来源：**remote preferences 优先**（正式通道，目标应用读不到框架托管的那份），
-     * 回退到目标应用私有目录里的 `watchcat.p2.policy`（只给联调/真机验证用，root 用 su 写）。
+     * 策略来源：**只有 remote preferences**（框架托管的模块 prefs，落点在模块自己那边，
+     * 目标应用看不见；目标应用也写不进来）。
+     *
+     * 0.7.0 曾留了一条"目标应用私有目录里的 `watchcat.p2.policy`"回退通道给联调，0.7.1 删掉：
+     * 那条通道等于在每个被注入应用的私有目录里留一个带 `watchcat` 字样的文件，
+     * 应用自己 `ls` 一下就能确认这台机器装了这套东西——比任何接口层检测都便宜。
      *
      * 0.7.0 只认 `hideList` 一个键；`policy.<目标包>` 那套每目标文本已经由迁移并进 `hideList`，
      * 不再读它——读它会让"页面改了名单、某个目标还按旧文本跑"这种最难查的不一致回来。
      */
-    private class Source(
-        private val prefs: SharedPreferences?,
-        private val file: File,
-    ) {
+    private class Source(private val prefs: SharedPreferences?) {
         @Volatile
         private var lastText: String? = null
-
-        @Volatile
-        private var lastMtime: Long = -1L
 
         @Volatile
         private var snap: PkgPolicy.Snapshot = PkgPolicy.Snapshot()
@@ -657,22 +763,17 @@ object PkgHook {
             "hit"
         }
 
-        private fun read(): String? {
-            try {
-                val list = prefs?.getString(KEY_LIST, null)
-                if (!list.isNullOrBlank()) return list
-            } catch (t: Throwable) {
-                // 框架没连上/被拒，继续走文件回退
-            }
-            try {
-                if (!file.exists()) return null
-                val m = file.lastModified()
-                if (m == lastMtime && lastText != null) return lastText
-                lastMtime = m
-                return file.readText()
-            } catch (t: Throwable) {
-                return null
-            }
+        /** App 归集完成的水位；没写过 / 读不到一律 0（等于"没人搬过，别裁"）。 */
+        fun ack(): Long = try {
+            prefs?.getString(KEY_ACK, null)?.toLongOrNull() ?: 0L
+        } catch (t: Throwable) {
+            0L
+        }
+
+        private fun read(): String? = try {
+            prefs?.getString(KEY_LIST, null)?.takeIf { it.isNotBlank() }
+        } catch (t: Throwable) {
+            null
         }
     }
 }
