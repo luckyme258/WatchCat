@@ -93,12 +93,13 @@ class PkgPolicyTest {
     fun legacyKeepKeysAreIgnoredNotFatal() {
         // 0.6.0 的 keep.* 在 0.7.0 被删；旧文本里还带着也不能让整份名单判死
         val snap = p.parse(
-            "version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=com.other.app\n" +
+            "version=1\narmed=yes\nbootId=$boot\nmode=hide\n" +
+                "hide=com.other.app,com.miui.home\n" +
                 "keep.home=com.miui.home\nkeep.ime=com.google.android.inputmethod.latin\n",
         )
         assertTrue(p.enabled(snap))
         assertTrue(p.isHidden("com.other.app", null, selfPkg, selfUid, snap))
-        // 判定层不再保护桌面/输入法：它们在风险名单里被硬禁（选择器），不靠这里兜
+        // 判定层不再保护桌面/输入法：keep.* 一律忽略，桌面进了保护名单就该被藏
         assertTrue(
             "0.7.0 不再有 keep 保护：桌面/输入法进了保护名单就该被藏",
             p.isHidden("com.miui.home", 10002, selfPkg, selfUid, snap),
