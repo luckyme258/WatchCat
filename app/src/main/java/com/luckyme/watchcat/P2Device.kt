@@ -73,7 +73,7 @@ object P2Device {
             val parts = t.split(Regex("\\s+"))
             if (parts.size >= 2 && parts[1].toIntOrNull() != null) out.add(parts[0])
         }
-        return out
+        return out.toList()
     }
 
     /**
