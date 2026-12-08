@@ -38,7 +38,7 @@ class WatchCatApp : Application(), XposedServiceHelper.OnServiceListener {
         Thread {
             runCatching { P2Store.migrateLegacy(this) }.getOrNull()?.let { m ->
                 if (m.done) {
-                    Log.i(TAG, "p2: migrated hide=${m.merged} paused=${m.paused.size} dropped=${m.dropped}")
+                    Log.i(TAG, "p2: migrated hide=${m.merged} paused=${m.paused.size}")
                 }
             }
         }.apply {

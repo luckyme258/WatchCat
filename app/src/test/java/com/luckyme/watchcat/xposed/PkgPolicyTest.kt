@@ -6,14 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 应用列表判定层验收表（P2）。
+ * 应用列表判定层验收表（P2，0.7.0）。
  *
  * 这里每条用例都对应一条"写错就会出事"的规则：
  *   · 默认全可见（fail-open），否则用户什么都没配就把应用搞崩；
  *   · 系统身份/自身永不隐藏（自杀保护）；
- *   · 白名单模式空集=不隐藏（一次写错不该把目标应用的所有依赖藏掉）；
- *   · **配置长期生效**（0.6.1）：bootId 不再是生效条件，换开机照样生效；
- *     旧文本里的 bootId 只当历史字段，不能让它把已配好的名单判死。
+ *   · 名单非空即长期生效，bootId 不再是生效条件（0.6.1）；
+ *   · 白名单模式与 keep 保护集在 0.7.0 被删：旧文本里的 `show=` / `keep.*` 只忽略，不生效；
+ *   · ROM 层必须显式 `rom=yes`，且必须排在"系统应用永不隐藏"之前。
  */
 class PkgPolicyTest {
 
@@ -53,7 +53,7 @@ class PkgPolicyTest {
     @Test
     fun armedWithoutListIsNotEnabled() {
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=\n")
-        assertFalse(p.enabled(snap))
+        assertFalse("名单为空 → 什么都没得藏，不许给每个进程白挂钩子", p.enabled(snap))
     }
 
     @Test
@@ -74,27 +74,40 @@ class PkgPolicyTest {
 
     @Test
     fun systemAppsAndFrameworkAreNeverHidden() {
-        val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=show\nshow=com.example.target\n")
+        val snap = hide("android", "com.android.systemui", "com.android.settings")
         assertFalse(p.isHidden("android", null, selfPkg, selfUid, snap))
         assertFalse(p.isHidden("com.android.systemui", 1000, selfPkg, selfUid, snap))
         assertFalse(p.isHidden("com.android.settings", 1000, selfPkg, selfUid, snap))
     }
 
     @Test
-    fun showModeHidesUnlistedButEmptyShowMeansNothingHidden() {
+    fun legacyShowModeIsInert() {
+        // 0.5.x 的白名单目标：0.7.0 不再支持 show，旧文本必须退化成"全可见"而不是"藏掉一切"
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=show\nshow=com.keep.app\n")
+        assertFalse(p.enabled(snap))
+        assertFalse(p.isHidden("com.other.app", null, selfPkg, selfUid, snap))
         assertFalse(p.isHidden("com.keep.app", null, selfPkg, selfUid, snap))
-        assertTrue(p.isHidden("com.other.app", null, selfPkg, selfUid, snap))
+    }
 
-        val empty = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=show\nshow=\n")
-        assertFalse(
-            "白名单为空时必须退化成不隐藏",
-            p.isHidden("com.other.app", null, selfPkg, selfUid, empty),
+    @Test
+    fun legacyKeepKeysAreIgnoredNotFatal() {
+        // 0.6.0 的 keep.* 在 0.7.0 被删；旧文本里还带着也不能让整份名单判死
+        val snap = p.parse(
+            "version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=com.other.app\n" +
+                "keep.home=com.miui.home\nkeep.ime=com.google.android.inputmethod.latin\n",
+        )
+        assertTrue(p.enabled(snap))
+        assertTrue(p.isHidden("com.other.app", null, selfPkg, selfUid, snap))
+        // 判定层不再保护桌面/输入法：它们在风险名单里被硬禁（选择器），不靠这里兜
+        assertTrue(
+            "0.7.0 不再有 keep 保护：桌面/输入法进了保护名单就该被藏",
+            p.isHidden("com.miui.home", 10002, selfPkg, selfUid, snap),
         )
     }
 
     @Test
-    fun parseIgnoresBrokenLinesAndComments() {        val snap = p.parse(
+    fun parseIgnoresBrokenLinesAndComments() {
+        val snap = p.parse(
             """
             # 注释
             version=1
@@ -110,11 +123,10 @@ class PkgPolicyTest {
         assertTrue(p.enabled(snap))
     }
 
-    // ---- ROM 特征包层（2026-11-22 新增）----
+    // ---- ROM 特征包层 ----
 
     @Test
     fun romLayerMustBeExplicitlyOptedIn() {
-        // 只写 armed+bootId，不写 rom=yes：ROM 层不生效，空名单也不启用（默认不生效，L10.1）
         val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=hide\nhide=\n")
         assertFalse(snap.rom)
         assertFalse(p.enabled(snap))
@@ -154,65 +166,8 @@ class PkgPolicyTest {
     }
 
     @Test
-    fun explicitShowOverridesRomLayer() {
-        // 用户在白名单里点名要看到的包，用户意图高于内建 ROM 规则
-        val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=show\nrom=yes\nshow=org.lineageos.updater\n")
-        assertFalse(p.isHidden("org.lineageos.updater", 1000, selfPkg, selfUid, snap))
-    }
-
-    // ---- 「只看基础」：暴露集合语义（2026-11-22 新增，方案 3 的默认姿态）----
-
-    @Test
-    fun baseSetModeExposesOnlyListedThirdParty() {
-        val snap = p.parse(
-            "version=1\narmed=yes\nbootId=$boot\nmode=show\n" +
-                "show=com.android.settings,com.miui.home,com.google.android.inputmethod.latin\n",
-        )
-        // 基础集里的第三方（桌面/输入法）可见
-        assertFalse(p.isHidden("com.miui.home", 10200, selfPkg, selfUid, snap))
-        assertFalse(p.isHidden("com.google.android.inputmethod.latin", 10189, selfPkg, selfUid, snap))
-        // 集外第三方一律看不到
-        assertTrue(p.isHidden("com.tencent.mm", 10181, selfPkg, selfUid, snap))
-        assertTrue(p.isHidden("com.xunmeng.pinduoduo", 10201, selfPkg, selfUid, snap))
-        // 系统应用（uid<10000）本来就有自杀保护，写了没写都一样可见
-        assertFalse(p.isHidden("com.android.webview", 1000, selfPkg, selfUid, snap))
-        assertFalse(p.isHidden("com.google.android.gms", 1000, selfPkg, selfUid, snap))
-        // 调用者自己永远可见
-        assertFalse(p.isHidden(selfPkg, selfUid, selfPkg, selfUid, snap))
-    }
-
-    @Test
-    fun emptyShowSetStaysFailOpenAndNotEnabled() {
-        // show 为空 = fail-open（全可见）。App 侧必须补基础集，钩子侧不能"空集隐藏"，否则把依赖全藏崩应用
-        val snap = p.parse("version=1\narmed=yes\nbootId=$boot\nmode=show\nshow=\n")
-        assertFalse("空白名单不算启用，别给每个进程白挂 60+ 钩子", p.enabled(snap))
-        assertFalse(p.isHidden("com.tencent.mm", 10181, selfPkg, selfUid, snap))
-    }
-
-    // ---- 0.6.0：读取方闸 + 保护集（keep）+ 完整性闸 --------------------------------
-
-    private fun keep(
-        hideNames: List<String>,
-        home: String?,
-        ime: String?,
-        web: String? = null,
-    ) = p.parse(
-        buildString {
-            append("version=1\n")
-            append("armed=yes\n")
-            append("bootId=").append(boot).append('\n')
-            append("mode=hide\n")
-            append("hide=").append(hideNames.joinToString(",")).append('\n')
-            append("rom=yes\n")
-            home?.let { append("keep.home=").append(it).append('\n') }
-            ime?.let { append("keep.ime=").append(it).append('\n') }
-            web?.let { append("keep.web=").append(it).append('\n') }
-        }
-    )
-
-    @Test
     fun systemReaderNeverJudges() {
-        val snap = keep(listOf("com.tencent.mm"), "com.miui.home", "com.google.android.inputmethod.latin")
+        val snap = hide("com.tencent.mm")
         assertFalse(
             "注入进系统进程（selfUid<10000）时不能判定，否则藏任何包都会波及整个系统",
             p.isHidden("com.tencent.mm", 10181, selfPkg, 1000, snap),
@@ -220,51 +175,8 @@ class PkgPolicyTest {
     }
 
     @Test
-    fun currentHomeAndImeAreKept() {
-        val snap = keep(
-            listOf("com.miui.home", "com.google.android.inputmethod.latin", "com.tencent.mm"),
-            "com.miui.home",
-            "com.google.android.inputmethod.latin",
-        )
-        assertFalse("藏掉当前桌面 = 没桌面", p.isHidden("com.miui.home", 10002, selfPkg, selfUid, snap))
-        assertFalse(
-            "藏掉唯一输入法 = 没键盘（Gboard 是 uid 10189，uid<10000 那层挡不住）",
-            p.isHidden("com.google.android.inputmethod.latin", 10189, selfPkg, selfUid, snap),
-        )
-        assertTrue(p.isHidden("com.tencent.mm", 10181, selfPkg, selfUid, snap))
-    }
-
-    @Test
-    fun keepWinsOverRomLayer() {
-        val snap = keep(
-            listOf("org.lineageos.updater"),
-            "com.miui.home",
-            "com.google.android.inputmethod.latin",
-            "org.lineageos.updater",
-        )
-        assertFalse("保护集排在 rom 层之前", p.isHidden("org.lineageos.updater", 1000, selfPkg, selfUid, snap))
-        assertTrue("rom 层仍然要能挡住 uid 1000 的 framework 包", p.isHidden("lineageos.platform", 1000, selfPkg, selfUid, snap))
-    }
-
-    @Test
-    fun incompleteKeepIsNotEnabled() {
-        val snap = keep(listOf("com.tencent.mm"), "com.miui.home", null)
-        assertFalse("缺当前输入法就整份不启用（fail-open），宁可什么都不藏", p.enabled(snap))
-    }
-
-    @Test
-    fun legacyTextWithoutKeepStillWorks() {
-        val snap = hide("com.tencent.mm") // 旧格式：没有任何 keep.* 键
-        assertTrue("升级不能把旧配置直接判死", p.enabled(snap))
-    }
-
-    @Test
     fun preinstalledNonSkeletonCanStillBeHidden() {
-        val snap = keep(
-            listOf("com.miui.systemAdSolution", "com.android.chrome"),
-            "com.miui.home",
-            "com.google.android.inputmethod.latin",
-        )
+        val snap = hide("com.miui.systemAdSolution", "com.android.chrome")
         assertTrue(
             "FLAG_SYSTEM 只提示不否决：厂商商城、预装浏览器应当能藏",
             p.isHidden("com.miui.systemAdSolution", 10500, selfPkg, selfUid, snap),

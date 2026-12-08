@@ -57,14 +57,12 @@ object PkgHook {
     private const val F_EVENTS = "watchcat.p2.events.jsonl"
     private const val F_POLICY = "watchcat.p2.policy"
 
-    /**
-     * 0.6.0 的单份隐藏名单：所有被注入目标共用一份。
-     * 读不到时按 per-target 的 `policy.<目标包>` 兜底，保证"新钩子 + 旧配置"不会断档。
-     */
+    /** 0.7.0 的保护名单：所有被注入目标共用一份。 */
     private const val KEY_LIST = "hideList"
+    private const val KEY_COLLECT = "collect"
 
-    private const val MAX_EVENT_BYTES = 96L * 1024L
-    private const val KEEP_EVENT_LINES = 200
+    private const val MAX_EVENT_BYTES = 1024L * 1024L
+    private const val KEEP_EVENT_LINES = 4_000
 
     /** 进程内只装一次（不是跨进程状态，每个被注入进程各有一份）。 */
     @Volatile
@@ -152,7 +150,7 @@ object PkgHook {
             selfUid = android.os.Process.myUid(),
             dataDir = dataDir,
             bootId = readBootId(),
-            source = Source(openPrefs(api), File("$dataDir/files/$F_POLICY"), "policy.$pkgName"),
+            source = Source(openPrefs(api), File("$dataDir/files/$F_POLICY")),
         )
         val snap = ctx.source.current()
         val armed = PkgPolicy.enabled(snap)
@@ -203,13 +201,9 @@ object PkgHook {
                     snap.armed -> "ok"
                     else -> "disarmed"
                 })
-                append("\nmode=").append(snap.mode.name.lowercase())
                 append("\nrom=").append(if (snap.rom) "yes" else "no")
                 append("\nhide=").append(snap.hide.size)
-                append("\nshow=").append(snap.show.size)
-                append("\nkeep=").append(
-                    listOfNotNull(snap.keepHome, snap.keepIme, snap.keepWeb).joinToString(",").ifEmpty { "-" },
-                )
+                append("\ncollect=").append(ctx.source.collect())
                 append("\nselfPkg=").append(ctx.selfPkg)
                 append("\nselfUid=").append(ctx.selfUid)
                 append("\nhooked=").append(hooked.size)
@@ -221,6 +215,8 @@ object PkgHook {
                 append("\nbootIdInText=").append(snap.bootId ?: "none")
             },
         )
+
+        if (ctx.source.collect() == "all") startFlusher(ctx)
     }
 
     private fun hookOne(api: XposedInterface, method: Method, name: String, ctx: Ctx): String? = try {
@@ -270,7 +266,13 @@ object PkgHook {
         }
 
         val raw = chain.proceed()
-        return filter(chain, name, raw, ctx, snap)
+        val out = filter(chain, name, raw, ctx, snap)
+        // 全量采集：没命中也要留一行（开发期用来定噪音库）。列表类没有单一目标，记成扫描。
+        if (collectAll(ctx)) {
+            val t = argPkg ?: if (name in LIST_NAMES || name in QUERY_NAMES) "*" else null
+            if (t != null) audit(ctx, name, t, "allow")
+        }
+        return out
     }
 
     /** 从参数里取"包名"：String 型方法取第一个 String，`VersionedPackage` 取包名，组件取 `packageName`。 */
@@ -321,12 +323,13 @@ object PkgHook {
             val p = pkgOf(item)
             if (p != null && safelyHidden(p, pkgUidOf(item), ctx, snap)) {
                 removed++
+                // 每条被剔的包单独记一行：照明弹的「保护应用」要按"被查的人"聚合，只记总数没法定位
+                audit(ctx, name, p, "filter")
                 continue
             }
             kept.add(item)
         }
         if (removed == 0) return raw
-        audit(ctx, name, "removed=" + removed, "filter")
         return kept
     }
 
@@ -339,12 +342,12 @@ object PkgHook {
             val p = e as? String
             if (p != null && safelyHidden(p, uid, ctx, snap)) {
                 removed++
+                audit(ctx, "getPackagesForUid", p, "filter")
             } else if (p != null) {
                 kept.add(p)
             }
         }
         if (removed == 0) return raw
-        audit(ctx, "getPackagesForUid", "removed=" + removed, "filter")
         return kept.toTypedArray()
     }
 
@@ -352,19 +355,17 @@ object PkgHook {
     private fun filterNamesForUids(raw: Any?, ctx: Ctx, snap: PkgPolicy.Snapshot): Any? {
         // 实参/返回值都是 String[]，这里只把命中项置 null（数组长度与下标必须保持，调用方按 uid 对位）
         val arr = raw as? Array<Any?> ?: return raw
-        var changed = 0
         for (i in arr.indices) {
             val p = arr[i] as? String ?: continue
             if (safelyHidden(p, null, ctx, snap)) {
                 try {
                     arr[i] = null
-                    changed++
+                    audit(ctx, "getNamesForUids", p, "filter")
                 } catch (t: Throwable) {
                     // 个别运行时对 String[] 写 null 也可能抛，忽略单项
                 }
             }
         }
-        if (changed > 0) audit(ctx, "getNamesForUids", "nulled=" + changed, "filter")
         return raw
     }
 
@@ -398,11 +399,11 @@ object PkgHook {
                 activities.removeAt(i)
                 if (i < filters.size) filters.removeAt(i)
                 removed++
+                audit(ctx, "getPreferredActivities", cn.packageName, "filter")
             } else {
                 i++
             }
         }
-        if (removed > 0) audit(ctx, "getPreferredActivities", "removed=" + removed, "filter")
         return activities.size
     }
 
@@ -439,26 +440,132 @@ object PkgHook {
         false
     }
 
+    // ---- 审计（证据） ---------------------------------------------------------------
+
+    private fun collectLevel(ctx: Ctx): String = try {
+        ctx.source.collect()
+    } catch (t: Throwable) {
+        "hit"
+    }
+
+    private fun collectAll(ctx: Ctx): Boolean = collectLevel(ctx) == "all"
+
+    /**
+     * 写一行事件。`act` 取值：`nnf` / `iae` / `null` / `filter` / `allow`。
+     *
+     * 采集级别在**每次调用**时现读，不在 install 时定死：设置页一改，下一次查询就按新档走。
+     *   · `off`：什么都不写；
+     *   · `hit`：只有命中保护名单才会走到这里，写即命中（默认）；
+     *   · `all`：命中照写，未命中也由 [handle] 记 `allow`——为了避免逐条 I/O，
+     *     全量模式走内存计数（[AllBuf]），每 5 s 或攒满 64 个不同三元组才 flush 一次。
+     *
+     * 行格式（照明弹的解析依赖它，改字段必须同步 `Events.parse`）：
+     * `ts=<ms> pkg=<调用方> api=<方法> target=<被查包> act=<结果> n=<次数> kind=<single|scan> pid=<pid> module=<ver>`
+     */
     private fun audit(ctx: Ctx, api: String, target: String, act: String) {
         try {
-            val f = File("${ctx.dataDir}/files/$F_EVENTS")
-            f.appendText(
-                "ts=" + System.currentTimeMillis() +
-                    " uid=" + ctx.selfUid +
-                    " pid=" + android.os.Process.myPid() +
-                    " pkg=" + ctx.selfPkg +
-                    " api=" + api +
-                    " target=" + target.replace('\n', ' ') +
-                    " act=" + act +
-                    " module=" + BuildConfig.VERSION_NAME + "\n"
-            )
-            if (f.length() > MAX_EVENT_BYTES) {
-                val tail = f.readLines().takeLast(KEEP_EVENT_LINES)
-                f.writeText(tail.joinToString("\n", postfix = "\n"))
+            when (collectLevel(ctx)) {
+                "off" -> return
+                "all" -> {
+                    AllBuf.add(ctx.selfPkg, ctx.selfUid, api, target, act, kindOf(api))
+                        ?.let { writeEvents(ctx, it) }
+                }
+                else -> writeEvents(ctx, listOf(Rec(System.currentTimeMillis(), ctx.selfPkg, ctx.selfUid, api, target, act, 1, kindOf(api))))
             }
         } catch (t: Throwable) {
             // 写不进就吞掉（L10.4 / L15.2），证据缺失不影响业务
         }
+    }
+
+    private fun kindOf(api: String): String = when {
+        api in NNF_NAMES || api in IAE_NAMES || api in NULL_NAMES || api in RESOLVE_NAMES -> "single"
+        api == "getPackagesForUid" || api == "getNamesForUids" -> "single"
+        else -> "scan"
+    }
+
+    private class Rec(
+        val ts: Long,
+        val caller: String,
+        val uid: Int,
+        val api: String,
+        val target: String,
+        val act: String,
+        var n: Int,
+        val kind: String,
+    )
+
+    private fun writeEvents(ctx: Ctx, recs: List<Rec>) {
+        if (recs.isEmpty()) return
+        val f = File("${ctx.dataDir}/files/$F_EVENTS")
+        val text = buildString {
+            for (r in recs) {
+                append("ts=").append(r.ts)
+                append(" pkg=").append(r.caller)
+                append(" uid=").append(r.uid)
+                append(" pid=").append(android.os.Process.myPid())
+                append(" api=").append(r.api)
+                append(" target=").append(r.target.replace('\n', ' '))
+                append(" act=").append(r.act)
+                append(" n=").append(r.n)
+                append(" kind=").append(r.kind)
+                append(" module=").append(BuildConfig.VERSION_NAME)
+                append('\n')
+            }
+        }
+        f.appendText(text)
+        if (f.length() > MAX_EVENT_BYTES) {
+            val tail = f.readLines().takeLast(KEEP_EVENT_LINES)
+            f.writeText(tail.joinToString("\n", postfix = "\n"))
+        }
+    }
+
+    /**
+     * 全量模式下的事件缓冲：按 (api,target,act) 去重计数，避免每个进程每秒几百行 I/O。
+     * 只在全量模式使用；"只记命中"是即时写（命中本来就少）。
+     */
+    private object AllBuf {
+        private val map = LinkedHashMap<String, Rec>()
+        private var lastFlush = System.currentTimeMillis()
+
+        @Synchronized
+        fun add(caller: String, uid: Int, api: String, target: String, act: String, kind: String): List<Rec>? {
+            val key = "$caller|$api|$target|$act"
+            val old = map[key]
+            if (old != null) {
+                old.n++
+                return null
+            }
+            map[key] = Rec(System.currentTimeMillis(), caller, uid, api, target, act, 1, kind)
+            return if (map.size >= 64) drain() else null
+        }
+
+        @Synchronized
+        fun drain(): List<Rec> {
+            if (map.isEmpty()) return emptyList()
+            val out = map.values.toList()
+            map.clear()
+            lastFlush = System.currentTimeMillis()
+            return out
+        }
+
+        @Synchronized
+        fun due(): Boolean = map.isNotEmpty() && System.currentTimeMillis() - lastFlush >= 5_000
+    }
+
+    private fun startFlusher(ctx: Ctx) {
+        Thread {
+            while (true) {
+                try {
+                    Thread.sleep(5_000)
+                    if (AllBuf.due()) writeEvents(ctx, AllBuf.drain())
+                } catch (t: Throwable) {
+                    // 被中断/写失败都不影响钩子本体的可用性
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "watchcat-p2-flush"
+        }.start()
     }
 
     private fun writeMarker(ctx: Ctx, body: String) {
@@ -510,17 +617,12 @@ object PkgHook {
      * 策略来源：**remote preferences 优先**（正式通道，目标应用读不到框架托管的那份），
      * 回退到目标应用私有目录里的 `watchcat.p2.policy`（只给联调/真机验证用，root 用 su 写）。
      *
-     * 读取顺序（0.6.0 起）：
-     *   1. 全局单键 `hideList` —— 一份名单作用于所有被注入目标；
-     *   2. 按目标键 `policy.<目标包名>` —— 0.5.x 的正式格式，迁移期内继续兜底；
-     *   3. 旧单键 `policy` —— 更早的"所有目标共用一份"，只在上面都读不到时兜底。
-     *
-     * 每次判定都会查一次：prefs 是内存 map（无 binder），file 走 mtime 比较，没变就不读盘。
+     * 0.7.0 只认 `hideList` 一个键；`policy.<目标包>` 那套每目标文本已经由迁移并进 `hideList`，
+     * 不再读它——读它会让"页面改了名单、某个目标还按旧文本跑"这种最难查的不一致回来。
      */
     private class Source(
         private val prefs: SharedPreferences?,
         private val file: File,
-        private val key: String,
     ) {
         @Volatile
         private var lastText: String? = null
@@ -546,14 +648,19 @@ object PkgHook {
             return parsed
         }
 
+        /** 采集级别：每次查询现读（prefs 是内存 map，无 I/O），不缓存，改设置当场生效。 */
+        fun collect(): String = try {
+            prefs?.getString(KEY_COLLECT, null)?.takeIf {
+                it == "off" || it == "hit" || it == "all"
+            } ?: "hit"
+        } catch (t: Throwable) {
+            "hit"
+        }
+
         private fun read(): String? {
             try {
                 val list = prefs?.getString(KEY_LIST, null)
                 if (!list.isNullOrBlank()) return list
-                val t = prefs?.getString(key, null)
-                if (!t.isNullOrBlank()) return t
-                val legacy = prefs?.getString("policy", null)
-                if (!legacy.isNullOrBlank()) return legacy
             } catch (t: Throwable) {
                 // 框架没连上/被拒，继续走文件回退
             }
