@@ -237,7 +237,9 @@ class MainActivity : Activity() {
                     if (overlays.isNotEmpty()) popOverlay()
                 }
             }
-            d.registerOnBackAnimationCallback(cb)
+            // 平台没有独立的「注册动画回调」入口：把实现了 OnBackAnimationCallback 的实例
+            // 交给 registerOnBackInvokedCallback，框架据 instanceof 判定并回放 started/progressed/cancelled。
+            d.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
             backRegistered = cb
         } else {
             val cb = OnBackInvokedCallback {
