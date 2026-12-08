@@ -28,6 +28,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="WatchCat"
+            android:enableOnBackInvokedCallback="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|uiMode"
             android:theme="@style/Theme.WatchCat">
             <intent-filter>

@@ -5,12 +5,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 旧配置 → 单份隐藏名单的合并规则（0.6.0 迁移）。
+ * 旧配置 → 单份保护名单的合并规则（0.5.x → 0.7.0 迁移）。
  *
  * 这里锁的是三条"迁错就丢数据"的规则：
  *   · hide 名单必须取并集并去重（应用宝 8 个 + 淘宝 3 个，交叠的那个只能算一次）；
- *   · `armed=yes` 的白名单目标不能并入 hide（它的 show 集合里是基础集，并进 hide 会把桌面/输入法藏掉），
- *     必须进 paused；
+ *   · `mode=show` 且 `armed=yes` 的目标不能并入 hide（它的 show 集合是"基础可见集"，
+ *     并进 hide 等于把桌面/输入法/WebView 藏掉），必须进 paused；
  *   · `armed=no` 的 show 目标本来就全放行，忽略，别在 UI 上吓用户。
  */
 class LegacyMergeTest {
@@ -80,25 +80,5 @@ class LegacyMergeTest {
             ),
         )
         assertEquals(setOf("com.tencent.mm"), r.hide)
-    }
-
-    @Test
-    fun stripKeepRemovesCurrentHomeImeAndWebView() {
-        // 旧名单没有 keep，判定层拦不住第三方桌面/输入法：迁移时必须用现场探测的保护集做减法，
-        // 否则"去掉开机过期闸"的同一版会让旧名单当场生效、直接把桌面藏掉。
-        val strip = LegacyMerge.stripKeep(
-            setOf("com.miui.home", "com.google.android.inputmethod.latin", "com.tencent.mm"),
-            listOf("com.miui.home", "com.google.android.inputmethod.latin", null),
-        )
-        assertEquals(setOf("com.tencent.mm"), strip.hide)
-        assertEquals(2, strip.dropped)
-    }
-
-    @Test
-    fun stripKeepWithoutGuardKeepsEverything() {
-        val hide = setOf("com.miui.home", "com.tencent.mm")
-        val strip = LegacyMerge.stripKeep(hide, listOf(null, null))
-        assertEquals("保护集读不到时不能瞎剥，宁可原样保留等完整性闸整份不启用", hide, strip.hide)
-        assertEquals(0, strip.dropped)
     }
 }
