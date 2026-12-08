@@ -33,6 +33,14 @@ object P2Store {
     const val COLLECT_HIT = "hit"
     const val COLLECT_ALL = "all"
 
+    /** 归集水位：App 读完事件后写自己这次读的时刻，钩子据此裁掉已搬走的行（0.7.1 §14）。 */
+    const val KEY_ACK = "ack"
+
+    /** 写水位。用 `commit()`：钩子下一个事件就要看它，异步 `apply()` 会晚一拍。 */
+    fun setAck(ctx: Context, millis: Long) {
+        runCatching { prefs(ctx).edit().putString(KEY_ACK, millis.toString()).commit() }
+    }
+
     fun prefs(ctx: Context): SharedPreferences {
         val remote = runCatching { FrameworkState.service()?.getRemotePreferences(GROUP) }.getOrNull()
         return remote ?: ctx.getSharedPreferences(LOCAL, Context.MODE_PRIVATE)
